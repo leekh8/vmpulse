@@ -1,0 +1,45 @@
+# vmpulse
+
+Read a VMware vSphere inventory, health-check every VM, and keep an external
+roster (Google Sheets) in sync — so you stop maintaining the list by hand.
+
+> **Status:** early WIP. Stage 1 (read-only inventory) is in place; Sheets sync is next.
+
+## Why
+
+A hand-maintained VM spreadsheet drifts the moment someone spins up a new guest.
+vmpulse polls vCenter on a schedule, health-checks every VM, and will upsert the
+result into your roster — so the list maintains itself.
+
+## Stage 1 — read-only inventory
+
+**No dependencies.** Standard library only — it calls the vCenter REST API over
+`urllib`, so there is nothing to `pip install`.
+
+```bash
+cp .env.example .env          # then fill in your vCenter details
+python vcenter_inventory.py             # VM list + power state
+python vcenter_inventory.py --details   # also resolve guest IP/hostname (needs VMware Tools)
+python vcenter_inventory.py --csv out.csv
+```
+
+Health states: `running` / `stopped` / `suspended` / `unknown`. Tools-heartbeat
+based precision (`degraded` / `down`) is added in a later stage via the guest API.
+
+> Uses the vSphere 7.0 U2+ `/api` REST paths. Older vCenter uses `/rest/com/vmware/...`.
+
+## Configuration
+
+All environment-specific values live in `.env` (git-ignored). Nothing about any
+particular environment is hard-coded — see `.env.example`.
+
+## Roadmap
+
+- [x] Stage 1 — read-only vCenter inventory + power-state health
+- [ ] Stage 2 — Tools-heartbeat health (guest API)
+- [ ] Stage 3 — Google Sheets upsert (manual columns preserved, missing VMs flagged not deleted)
+- [ ] Stage 4 — scheduled run (Task Scheduler / cron)
+
+## License
+
+MIT
