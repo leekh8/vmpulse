@@ -23,6 +23,18 @@ python vcenter_inventory.py --details   # also resolve guest IP/hostname (needs 
 python vcenter_inventory.py --csv out.csv
 ```
 
+### Example output
+
+```text
+name                          power_state   health     ip_address        vm_id
+-------------------------------------------------------------------------------
+db-prod-01                    POWERED_ON    running    10.0.12.21        vm-1042
+web-prod-02                   POWERED_ON    running    10.0.12.22        vm-1043
+build-runner-07               POWERED_OFF   stopped                      vm-1190
+
+총 3대  |  running=2  stopped=1
+```
+
 Health states: `running` / `stopped` / `suspended` / `unknown`. Tools-heartbeat
 based precision (`degraded` / `down`) is added in a later stage via the guest API.
 

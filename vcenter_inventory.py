@@ -24,6 +24,7 @@ import json
 import os
 import ssl
 import sys
+from typing import Any
 from urllib import request, error
 
 
@@ -40,12 +41,27 @@ def load_env(path: str = ".env") -> None:
             os.environ.setdefault(key.strip(), value.strip())
 
 
-def _ssl_context(insecure: bool):
+def _ssl_context(insecure: bool) -> ssl.SSLContext | None:
+    """insecure=True면 인증서 검증을 끈 SSL 컨텍스트를, 아니면 None(기본 검증)을 반환한다."""
     return ssl._create_unverified_context() if insecure else None
 
 
 def login(host: str, user: str, password: str, insecure: bool) -> str:
-    """세션을 생성하고 API 세션 토큰을 반환한다."""
+    """세션을 생성하고 API 세션 토큰을 반환한다.
+
+    Args:
+        host: vCenter 호스트(FQDN/IP).
+        user: 로그인 계정 (예: administrator@vsphere.local).
+        password: 계정 비밀번호.
+        insecure: True면 TLS 인증서 검증을 생략한다.
+
+    Returns:
+        이후 요청의 ``vmware-api-session-id`` 헤더에 쓸 세션 토큰 문자열.
+
+    Raises:
+        urllib.error.HTTPError: 인증 실패(401) 등 HTTP 오류.
+        urllib.error.URLError: 접속/네트워크/인증서 오류.
+    """
     url = f"https://{host}/api/session"
     cred = base64.b64encode(f"{user}:{password}".encode()).decode()
     req = request.Request(url, method="POST", headers={"Authorization": f"Basic {cred}"})
@@ -53,7 +69,7 @@ def login(host: str, user: str, password: str, insecure: bool) -> str:
         return json.loads(resp.read().decode())
 
 
-def api_get(host: str, path: str, token: str, insecure: bool):
+def api_get(host: str, path: str, token: str, insecure: bool) -> Any:
     """세션 토큰으로 GET 요청을 보내고 JSON을 반환한다."""
     req = request.Request(f"https://{host}{path}",
                           headers={"vmware-api-session-id": token})
@@ -66,6 +82,12 @@ def assess_health(power_state: str) -> str:
 
     REST 목록 API는 전원 상태까지만 준다. VMware Tools heartbeat 기반의
     정밀 헬스는 이후 단계에서 게스트 API로 보강한다.
+
+    Args:
+        power_state: vCenter 전원 상태(POWERED_ON / POWERED_OFF / SUSPENDED 등).
+
+    Returns:
+        ``running`` / ``stopped`` / ``suspended`` 중 하나, 매핑 불가 시 ``unknown``.
     """
     return {
         "POWERED_ON": "running",
@@ -75,7 +97,22 @@ def assess_health(power_state: str) -> str:
 
 
 def collect_vms(host: str, token: str, insecure: bool, details: bool) -> list[dict]:
-    """전체 VM을 조회한다. details=True면 VM별 게스트 IP/호스트명까지 추가 조회."""
+    """전체 VM을 조회해 레코드 목록으로 반환한다.
+
+    Args:
+        host: vCenter 호스트(FQDN/IP).
+        token: ``login``으로 받은 세션 토큰.
+        insecure: True면 TLS 인증서 검증을 생략한다.
+        details: True면 VM별 게스트 IP/호스트명까지 추가 조회한다(느림, Tools 필요).
+
+    Returns:
+        VM별 dict 레코드 리스트(vm_id/name/power_state/cpu/memory_mib/
+        ip_address/guest_hostname/health 키).
+
+    Raises:
+        urllib.error.HTTPError: 목록 조회 HTTP 오류.
+        urllib.error.URLError: 접속/네트워크 오류.
+    """
     vms = api_get(host, "/api/vcenter/vm", token, insecure)
     records = []
     for vm in vms:
@@ -97,7 +134,7 @@ def collect_vms(host: str, token: str, insecure: bool, details: bool) -> list[di
     return records
 
 
-def _guest_identity(host: str, vm_id: str, token: str, insecure: bool):
+def _guest_identity(host: str, vm_id: str, token: str, insecure: bool) -> tuple[str, str]:
     """게스트 IP/호스트명을 조회한다 (VMware Tools 필요 — 없으면 빈값)."""
     try:
         data = api_get(host, f"/api/vcenter/vm/{vm_id}/guest/identity", token, insecure)
@@ -136,8 +173,16 @@ def write_csv(records: list[dict], path: str) -> None:
         writer.writerows(records)
 
 
-def load_config():
-    """.env에서 접속 정보를 로드한다 (누락 시 명확한 에러)."""
+def load_config() -> tuple[str, str, str, bool]:
+    """.env에서 접속 정보를 로드한다 (누락 시 명확한 에러).
+
+    Returns:
+        ``(host, user, password, insecure)`` 튜플.
+
+    Raises:
+        SystemExit: VCENTER_HOST/VCENTER_USER/VCENTER_PASSWORD 중 하나라도
+            비어 있으면 안내 메시지와 함께 종료한다.
+    """
     load_env()
     host = os.getenv("VCENTER_HOST")
     user = os.getenv("VCENTER_USER")
