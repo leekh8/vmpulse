@@ -139,8 +139,8 @@ def _guest_identity(host: str, vm_id: str, token: str, insecure: bool) -> tuple[
     try:
         data = api_get(host, f"/api/vcenter/vm/{vm_id}/guest/identity", token, insecure)
         return data.get("ip_address", "") or "", data.get("host_name", "") or ""
-    except error.HTTPError:
-        return "", ""   # Tools 미설치/미실행 등
+    except (error.HTTPError, error.URLError):
+        return "", ""   # Tools 미설치/미실행, 일시 네트워크 오류 등 — 해당 VM만 건너뜀
 
 
 def summarize(records: list[dict]) -> str:
@@ -187,7 +187,8 @@ def load_config() -> tuple[str, str, str, bool]:
     host = os.getenv("VCENTER_HOST")
     user = os.getenv("VCENTER_USER")
     password = os.getenv("VCENTER_PASSWORD")
-    if not all([host, user, password]):
+    # and 체인으로 검사해야 이후 코드에서 None이 아닌 str로 타입이 좁혀진다(정적 검사 통과).
+    if not (host and user and password):
         sys.exit("VCENTER_HOST / VCENTER_USER / VCENTER_PASSWORD를 .env에 설정하세요. "
                  "(.env.example을 복사해 .env로 만든 뒤 값을 채우면 됩니다.)")
     insecure = os.getenv("VCENTER_INSECURE", "true").lower() in ("1", "true", "yes")
@@ -211,11 +212,17 @@ def main() -> None:
         sys.exit(f"API 오류 {e.code}: {e.reason} ({hint})")
     except error.URLError as e:
         sys.exit(f"접속 실패: {e.reason} (VCENTER_HOST/네트워크/인증서 확인)")
+    except json.JSONDecodeError:
+        sys.exit("응답을 JSON으로 해석하지 못했습니다 — vCenter가 아닌 "
+                 "프록시/로그인 페이지 응답일 수 있습니다 (VCENTER_HOST 확인).")
 
     print_table(records)
     if args.csv:
-        write_csv(records, args.csv)
-        print(f"\nCSV 저장: {args.csv}", file=sys.stderr)
+        if records:
+            write_csv(records, args.csv)
+            print(f"\nCSV 저장: {args.csv}", file=sys.stderr)
+        else:
+            print("\nCSV 미저장: 수집된 VM이 없습니다.", file=sys.stderr)
 
 
 if __name__ == "__main__":
