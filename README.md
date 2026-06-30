@@ -1,5 +1,10 @@
 # vmpulse
 
+[![CI](https://github.com/leekh8/vmpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/leekh8/vmpulse/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+![license](https://img.shields.io/badge/license-MIT-green)
+
 Read a VMware vSphere inventory, health-check every VM, and keep an external
 roster (Google Sheets) in sync — so you stop maintaining the list by hand.
 
