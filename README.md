@@ -6,25 +6,26 @@
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 Read a VMware vSphere inventory, health-check every VM, and keep an external
-roster (Google Sheets) in sync — so you stop maintaining the list by hand.
+roster (Google Sheets) in sync, so you stop maintaining the list by hand.
 
-> **Status:** early WIP. Stage 1 (read-only inventory) is in place; Sheets sync is next.
+> **Status:** early WIP. Stage 1 (read-only inventory) and Stage 2 (VMware Tools health) are in place; Sheets sync is next.
 
 ## Why
 
 A hand-maintained VM spreadsheet drifts the moment someone spins up a new guest.
 vmpulse polls vCenter on a schedule, health-checks every VM, and will upsert the
-result into your roster — so the list maintains itself.
+result into your roster, so the list maintains itself.
 
-## Stage 1 — read-only inventory
+## Stage 1: read-only inventory
 
-**No dependencies.** Standard library only — it calls the vCenter REST API over
+**No dependencies.** Standard library only. It calls the vCenter REST API over
 `urllib`, so there is nothing to `pip install`.
 
 ```bash
 cp .env.example .env          # then fill in your vCenter details
 python vcenter_inventory.py             # VM list + power state
 python vcenter_inventory.py --details   # also resolve guest IP/hostname (needs VMware Tools)
+python vcenter_inventory.py --tools     # also check VMware Tools on powered-on VMs
 python vcenter_inventory.py --csv out.csv
 ```
 
@@ -40,15 +41,33 @@ build-runner-07               POWERED_OFF   stopped                      vm-1190
 총 3대  |  running=2  stopped=1
 ```
 
-Health states: `running` / `stopped` / `suspended` / `unknown`. Tools-heartbeat
-based precision (`degraded` / `down`) is added in a later stage via the guest API.
+Health states: `running` / `stopped` / `suspended` / `unknown`.
+
+## Stage 2: VMware Tools health
+
+`--tools` reads `GET /api/vcenter/vm/{vm}/tools` for every powered-on VM (one extra
+request per VM) and adds three CSV columns: `tools_run_state`, `tools_version_status`
+and `tools_health`. The columns are always present; they stay empty without `--tools`.
+
+| `tools_health` | When |
+|---|---|
+| `OK` | Tools running and version `CURRENT`, `UNMANAGED`, `SUPPORTED_NEW` or not reported |
+| `TOOLS_NOT_INSTALLED` | version status `NOT_INSTALLED` |
+| `TOOLS_NOT_RUNNING` | run state `NOT_RUNNING` |
+| `TOOLS_OUTDATED` | version status `SUPPORTED_OLD` |
+| `TOOLS_UNSUPPORTED` | version status `TOO_OLD_UNSUPPORTED`, `TOO_NEW` or `BLACKLISTED` |
+| `UNKNOWN` | request failed, or a missing or undocumented value |
+| `N/A` | VM not powered on (not queried) |
+
+The table then ends with a second summary line, e.g. `Tools  |  N/A=1  OK=2`.
+A failed Tools request marks only that VM `UNKNOWN`; the run continues.
 
 > Uses the vSphere 7.0 U2+ `/api` REST paths. Older vCenter uses `/rest/com/vmware/...`.
 
 ## Configuration
 
 All environment-specific values live in `.env` (git-ignored). Nothing about any
-particular environment is hard-coded — see `.env.example`.
+particular environment is hard-coded; see `.env.example`.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -63,14 +82,15 @@ particular environment is hard-coded — see `.env.example`.
 - Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed.
 - Redirects are refused, because `urllib` would resend the `Authorization` and session headers to the new location.
 - Every request has a 30 second timeout. The API session is deleted on exit, on success and on failure.
+- VM IDs from the server are percent-encoded as a single path segment; `.`, `..` and IDs that cannot be encoded are skipped for that VM only.
 - CSV cells that start with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` so a VM name or guest hostname cannot run as a spreadsheet formula.
 
 ## Roadmap
 
-- [x] Stage 1 — read-only vCenter inventory + power-state health
-- [ ] Stage 2 — Tools-heartbeat health (guest API)
-- [ ] Stage 3 — Google Sheets upsert (manual columns preserved, missing VMs flagged not deleted)
-- [ ] Stage 4 — scheduled run (Task Scheduler / cron)
+- [x] Stage 1: read-only vCenter inventory + power-state health
+- [x] Stage 2: VMware Tools health (run state + version status)
+- [ ] Stage 3: Google Sheets upsert (manual columns preserved, missing VMs flagged not deleted)
+- [ ] Stage 4: scheduled run (Task Scheduler / cron)
 
 ## License
 

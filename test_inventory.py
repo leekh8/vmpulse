@@ -4,6 +4,7 @@ assess_health / summarize 등 vCenter 접속 없이 검증 가능한 함수만 �
 
     python -m unittest test_inventory -v
 """
+import csv
 import io
 import json
 import os
@@ -245,7 +246,7 @@ class _FakeOpener:
         raise AssertionError(f"unexpected url {req.full_url}")
 
 
-class TestRequests(unittest.TestCase):
+class _OpenerCase(unittest.TestCase):
     ctx = ssl.create_default_context()
 
     def _patch(self, routes: dict) -> _FakeOpener:
@@ -254,6 +255,9 @@ class TestRequests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         return fake
+
+
+class TestRequests(_OpenerCase):
 
     def test_requests_use_timeout(self) -> None:
         fake = self._patch({"/api/session": json.dumps("tok").encode()})
@@ -284,6 +288,183 @@ class TestRequests(unittest.TestCase):
         self.assertEqual(vi._guest_identity("vcenter.example.com", "../x?y", "tok", self.ctx),
                          ("192.0.2.5", "h"))
         self.assertIn("/api/vcenter/vm/..%2Fx%3Fy/guest/identity", fake.calls[0][1])
+
+
+# GET /api/vcenter/vm/{vm}/tools 응답(Vm_Tools_Info). 키 구성은 공식 문서 예시 그대로다:
+# https://developer.broadcom.com/xapis/vsphere-automation-api/8.0.3/vcenter/data-structures/Vm_Tools_Info/
+def _tools_body(run_state: str = "RUNNING", version_status: str | None = "CURRENT") -> bytes:
+    info = {
+        "auto_update_supported": False,
+        "install_attempt_count": 0,
+        "error": {},
+        "version_number": 12416,
+        "version": "12.4.0",
+        "upgrade_policy": "MANUAL",
+        "version_status": version_status,
+        "install_type": "OPEN_VM_TOOLS",
+        "run_state": run_state,
+    }
+    if version_status is None:
+        del info["version_status"]   # 선택 필드: 서버가 모르면 빠진다
+    return json.dumps(info).encode()
+
+
+class TestAssessTools(unittest.TestCase):
+    def test_powered_off_and_suspended_not_applicable(self) -> None:
+        for ps in ("POWERED_OFF", "SUSPENDED", ""):
+            self.assertEqual(vi.assess_tools(ps, "RUNNING", "CURRENT"), "N/A")
+
+    def test_running_current_is_ok(self) -> None:
+        for rs in ("RUNNING", "EXECUTING_SCRIPTS"):
+            for vs in ("CURRENT", "UNMANAGED", "SUPPORTED_NEW", ""):
+                self.assertEqual(vi.assess_tools("POWERED_ON", rs, vs), "OK")
+
+    def test_not_running(self) -> None:
+        self.assertEqual(vi.assess_tools("POWERED_ON", "NOT_RUNNING", "CURRENT"),
+                         "TOOLS_NOT_RUNNING")
+
+    def test_not_installed_wins_over_run_state(self) -> None:
+        self.assertEqual(vi.assess_tools("POWERED_ON", "NOT_RUNNING", "NOT_INSTALLED"),
+                         "TOOLS_NOT_INSTALLED")
+
+    def test_outdated_and_unsupported(self) -> None:
+        self.assertEqual(vi.assess_tools("POWERED_ON", "RUNNING", "SUPPORTED_OLD"), "TOOLS_OUTDATED")
+        for vs in ("TOO_OLD_UNSUPPORTED", "TOO_NEW", "BLACKLISTED"):
+            self.assertEqual(vi.assess_tools("POWERED_ON", "RUNNING", vs), "TOOLS_UNSUPPORTED")
+
+    def test_unknown_values_are_not_ok(self) -> None:
+        self.assertEqual(vi.assess_tools("POWERED_ON", "", ""), "UNKNOWN")
+        self.assertEqual(vi.assess_tools("POWERED_ON", "SOMETHING_NEW", "CURRENT"), "UNKNOWN")
+        self.assertEqual(vi.assess_tools("POWERED_ON", "RUNNING", "SOMETHING_NEW"), "UNKNOWN")
+        self.assertEqual(vi.assess_tools("POWERED_ON", "NOT_RUNNING", "SOMETHING_NEW"), "UNKNOWN")
+
+
+class TestToolsCollection(_OpenerCase):
+    _LIST = json.dumps([
+        {"vm": "vm-1", "name": "web", "power_state": "POWERED_ON", "cpu_count": 2, "memory_size_MiB": 4096},
+        {"vm": "vm-2", "name": "db", "power_state": "POWERED_ON", "cpu_count": 4, "memory_size_MiB": 8192},
+        {"vm": "vm-3", "name": "off", "power_state": "POWERED_OFF", "cpu_count": 1, "memory_size_MiB": 1024},
+    ]).encode()
+
+    def test_tools_columns_and_verdicts(self) -> None:
+        fake = self._patch({
+            "/api/vcenter/vm": self._LIST,
+            "/vm-1/tools": _tools_body("RUNNING", "SUPPORTED_OLD"),
+            "/vm-2/tools": _tools_body("NOT_RUNNING", None),
+        })
+        recs = vi.collect_vms("vcenter.example.com", "tok", self.ctx, False, True)
+        got = [(r["tools_run_state"], r["tools_version_status"], r["tools_health"]) for r in recs]
+        self.assertEqual(got, [("RUNNING", "SUPPORTED_OLD", "TOOLS_OUTDATED"),
+                               ("NOT_RUNNING", "", "TOOLS_NOT_RUNNING"),
+                               ("", "", "N/A")])
+        # 꺼진 VM은 조회하지 않는다.
+        urls = [c[1] for c in fake.calls]
+        self.assertFalse(any(u.endswith("/vm-3/tools") for u in urls))
+        self.assertEqual(sum(u.endswith("/tools") for u in urls), 2)
+        self.assertEqual(vi.summarize(recs, "tools_health"),
+                         "N/A=1  TOOLS_NOT_RUNNING=1  TOOLS_OUTDATED=1")
+
+    def test_tools_failure_isolated_to_one_vm(self) -> None:
+        self._patch({
+            "/api/vcenter/vm": self._LIST,
+            "/vm-1/tools": error.HTTPError("https://vcenter.example.com/x", 404, "nf", {}, None),
+            "/vm-2/tools": _tools_body("RUNNING", "CURRENT"),
+        })
+        recs = vi.collect_vms("vcenter.example.com", "tok", self.ctx, False, True)
+        self.assertEqual([r["tools_health"] for r in recs], ["UNKNOWN", "OK", "N/A"])
+
+    def test_tools_bad_shapes_are_unknown(self) -> None:
+        for body in (b"[]", b'{"run_state": 3}', b"not json", b'"RUNNING"',
+                     b'{"version_status": "NOT_INSTALLED"}',
+                     b'{"run_state": "RUNNING", "version_status": 5}'):
+            self._patch({"/tools": body})
+            self.assertEqual(vi._tools_info("vcenter.example.com", "vm-1", "tok", self.ctx), ("", ""))
+
+    def test_null_version_status_is_allowed(self) -> None:
+        self._patch({"/tools": b'{"run_state": "RUNNING", "version_status": null}'})
+        self.assertEqual(vi._tools_info("vcenter.example.com", "vm-1", "tok", self.ctx),
+                         ("RUNNING", ""))
+
+    def test_missing_run_state_never_gives_verdict(self) -> None:
+        self.assertEqual(vi.assess_tools("POWERED_ON", "", "NOT_INSTALLED"), "UNKNOWN")
+
+    def test_unusable_vm_ids_skip_request(self) -> None:
+        fake = self._patch({})
+        for bad in ("", ".", "..", "vm-\ud800", None, 0, False):
+            self.assertEqual(vi._tools_info("vcenter.example.com", bad, "tok", self.ctx), ("", ""))
+            self.assertEqual(vi._guest_identity("vcenter.example.com", bad, "tok", self.ctx), ("", ""))
+        self.assertEqual(fake.calls, [])
+
+    def test_bad_vm_id_isolated_in_collect(self) -> None:
+        body = json.dumps([
+            {"vm": "vm-\ud800", "name": "bad", "power_state": "POWERED_ON"},
+            {"vm": "vm-2", "name": "ok", "power_state": "POWERED_ON"},
+        ]).encode()
+        self._patch({"/api/vcenter/vm": body, "/vm-2/tools": _tools_body()})
+        recs = vi.collect_vms("vcenter.example.com", "tok", self.ctx, False, True)
+        self.assertEqual([r["tools_health"] for r in recs], ["UNKNOWN", "OK"])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv(recs, path)   # 서로게이트가 있어도 파일 끝까지 쓴다
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1][0], "vm-\\ud800")
+
+    def test_tools_request_uses_timeout(self) -> None:
+        fake = self._patch({"/tools": _tools_body()})
+        vi._tools_info("vcenter.example.com", "vm-1", "tok", self.ctx)
+        self.assertEqual(fake.calls[0], ("GET", "https://vcenter.example.com/api/vcenter/vm/vm-1/tools",
+                                         vi.DEFAULT_TIMEOUT))
+
+    def test_tools_quotes_vm_id(self) -> None:
+        fake = self._patch({"/tools": _tools_body()})
+        self.assertEqual(vi._tools_info("vcenter.example.com", "../x?y", "tok", self.ctx),
+                         ("RUNNING", "CURRENT"))
+        self.assertTrue(fake.calls[0][1].endswith("/api/vcenter/vm/..%2Fx%3Fy/tools"))
+
+    def test_without_flag_no_tools_requests_but_same_columns(self) -> None:
+        fake = self._patch({"/api/vcenter/vm": self._LIST})
+        recs = vi.collect_vms("vcenter.example.com", "tok", self.ctx, False)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual({r["tools_health"] for r in recs}, {""})
+        self.assertIn("tools_run_state", recs[0])
+        self.assertEqual(vi.summarize(recs, "tools_health"), "")
+
+    def test_csv_has_tools_columns_and_escapes_values(self) -> None:
+        self._patch({"/api/vcenter/vm": self._LIST,
+                     "/vm-1/tools": _tools_body("RUNNING", "CURRENT"),
+                     "/vm-2/tools": _tools_body("=cmd()", "CURRENT")})
+        recs = vi.collect_vms("vcenter.example.com", "tok", self.ctx, False, True)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv(recs, path)
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+        self.assertEqual(rows[0][-3:], ["tools_run_state", "tools_version_status", "tools_health"])
+        self.assertEqual(rows[1][-3:], ["RUNNING", "CURRENT", "OK"])
+        # 서버가 준 문서 밖 값은 판정 UNKNOWN, CSV에서는 수식으로 실행되지 않는다.
+        self.assertEqual(rows[2][-3:], ["'=cmd()", "CURRENT", "UNKNOWN"])
+        self.assertEqual(rows[3][-3:], ["", "", "N/A"])
+
+    def test_main_tools_flag_reaches_collect_and_prints_summary(self) -> None:
+        self._patch({"/api/session": json.dumps("tok").encode(),
+                     "/api/vcenter/vm": self._LIST,
+                     "/tools": _tools_body("RUNNING", "CURRENT")})
+        cfg = ("vcenter.example.com", "u", "p", False, None)
+        with mock.patch.object(vi, "load_config", return_value=cfg), \
+             mock.patch("sys.argv", ["vcenter_inventory.py", "--tools"]), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             mock.patch("sys.stdout", io.StringIO()) as out:
+            vi.main()
+        self.assertIn("Tools  |  N/A=1  OK=2", out.getvalue())
+
+    def test_table_prints_tools_summary_line(self) -> None:
+        recs = [{"name": "a", "power_state": "POWERED_ON", "health": "running", "ip_address": "",
+                 "vm_id": "vm-1", "tools_health": "OK"}]
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            vi.print_table(recs)
+        self.assertIn("Tools  |  OK=1", out.getvalue())
 
 
 class TestMainSession(unittest.TestCase):

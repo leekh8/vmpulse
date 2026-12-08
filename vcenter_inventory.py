@@ -13,6 +13,7 @@ vSphere 7.0 U2+ 의 /api 경로를 사용한다. 더 구버전이면 /rest/com/v
 사용:
     python vcenter_inventory.py                  # VM 목록 + 전원 상태
     python vcenter_inventory.py --details        # 게스트 IP/호스트명까지 (Tools 필요, 느림)
+    python vcenter_inventory.py --tools          # 켜진 VM의 VMware Tools 상태와 판정
     python vcenter_inventory.py --csv out.csv
 """
 from __future__ import annotations
@@ -137,8 +138,8 @@ def api_get(host: str, path: str, token: str, ctx: ssl.SSLContext) -> Any:
 def assess_health(power_state: str) -> str:
     """전원 상태로 1차 헬스를 판정한다.
 
-    REST 목록 API는 전원 상태까지만 준다. VMware Tools heartbeat 기반의
-    정밀 헬스는 이후 단계에서 게스트 API로 보강한다.
+    REST 목록 API는 전원 상태까지만 준다. VMware Tools 기반 판정은
+    ``assess_tools``가 따로 ``tools_health`` 칸에 낸다(``--tools``).
 
     Args:
         power_state: vCenter 전원 상태(POWERED_ON / POWERED_OFF / SUSPENDED 등).
@@ -153,7 +154,105 @@ def assess_health(power_state: str) -> str:
     }.get(power_state, "unknown")
 
 
-def collect_vms(host: str, token: str, ctx: ssl.SSLContext, details: bool) -> list[dict]:
+# VMware Tools 판정. 근거 문서(vSphere Automation API, GET /api/vcenter/vm/{vm}/tools):
+#   https://developer.broadcom.com/xapis/vsphere-automation-api/8.0.3/vcenter/api/vcenter/vm/vm/tools/get/
+#   https://developer.broadcom.com/xapis/vsphere-automation-api/8.0.3/vcenter/data-structures/Vm_Tools_Info/
+# run_state(필수): NOT_RUNNING / RUNNING / EXECUTING_SCRIPTS
+# version_status(선택, 알 때만 온다): NOT_INSTALLED / CURRENT / UNMANAGED / TOO_OLD_UNSUPPORTED /
+#   SUPPORTED_OLD / SUPPORTED_NEW / TOO_NEW / BLACKLISTED
+TOOLS_OK = "OK"
+TOOLS_NOT_INSTALLED = "TOOLS_NOT_INSTALLED"
+TOOLS_NOT_RUNNING = "TOOLS_NOT_RUNNING"
+TOOLS_OUTDATED = "TOOLS_OUTDATED"
+TOOLS_UNSUPPORTED = "TOOLS_UNSUPPORTED"
+TOOLS_UNKNOWN = "UNKNOWN"
+TOOLS_NOT_APPLICABLE = "N/A"   # 켜져 있지 않은 VM. Tools가 돌 수 없으므로 조회하지 않는다.
+
+_RUNNING_STATES = {"RUNNING", "EXECUTING_SCRIPTS"}
+# UNMANAGED = open-vm-tools 처럼 게스트 OS 패키지로 관리되는 Tools. 버전 비교 대상이 아니다.
+_VERSION_OK = {"CURRENT", "UNMANAGED", "SUPPORTED_NEW"}
+_VERSION_OUTDATED = {"SUPPORTED_OLD"}
+# 지원 범위 밖이거나(TOO_OLD_UNSUPPORTED, TOO_NEW) 심각한 버그가 알려진 버전(BLACKLISTED).
+_VERSION_UNSUPPORTED = {"TOO_OLD_UNSUPPORTED", "TOO_NEW", "BLACKLISTED"}
+_VERSION_KNOWN = {"NOT_INSTALLED"} | _VERSION_OK | _VERSION_OUTDATED | _VERSION_UNSUPPORTED
+
+
+def assess_tools(power_state: str, run_state: str, version_status: str) -> str:
+    """VMware Tools 상태로 VM 헬스를 판정한다.
+
+    Args:
+        power_state: vCenter 전원 상태.
+        run_state: Tools.Info.run_state. 조회 실패나 값 없음은 빈 문자열.
+        version_status: Tools.Info.version_status. 문서상 선택 필드라 빈 문자열일 수 있다.
+
+    Returns:
+        ``OK`` / ``TOOLS_NOT_INSTALLED`` / ``TOOLS_NOT_RUNNING`` / ``TOOLS_OUTDATED`` /
+        ``TOOLS_UNSUPPORTED`` / ``UNKNOWN`` 중 하나. 켜진 VM이 아니면 ``N/A``.
+        모르는 값(이후 API 버전에서 추가된 enum 등)은 OK로 넘기지 않고 ``UNKNOWN``이다.
+    """
+    if power_state != "POWERED_ON":
+        return TOOLS_NOT_APPLICABLE
+    # run_state는 필수 필드다. 없거나 모르는 값이면 응답을 믿지 않는다.
+    if run_state != "NOT_RUNNING" and run_state not in _RUNNING_STATES:
+        return TOOLS_UNKNOWN
+    if version_status and version_status not in _VERSION_KNOWN:
+        return TOOLS_UNKNOWN
+    if version_status == "NOT_INSTALLED":
+        return TOOLS_NOT_INSTALLED
+    if run_state == "NOT_RUNNING":
+        return TOOLS_NOT_RUNNING
+    if version_status in _VERSION_UNSUPPORTED:
+        return TOOLS_UNSUPPORTED
+    if version_status in _VERSION_OUTDATED:
+        return TOOLS_OUTDATED
+    # version_status는 "알 때만" 오는 선택 필드다. Tools가 돌고 있으면 heartbeat 기준으로는 정상이다.
+    return TOOLS_OK
+
+
+def _vm_path(vm_id: Any, suffix: str) -> str | None:
+    """``/api/vcenter/vm/{vm_id}{suffix}`` 경로를 만든다. 쓸 수 없는 vm_id면 None.
+
+    vm_id는 서버 응답 값이다. 경로 한 칸으로만 쓰이도록 '/', '?' 등을 인코딩하고,
+    인코딩해도 그대로 남는 '.', '..'(상위 경로로 해석될 수 있다)와 UTF-8로 인코딩할 수 없는
+    값(짝 없는 서로게이트)은 거부한다. 거부된 VM은 호출부에서 그 VM만 빈값으로 남는다.
+    """
+    if not isinstance(vm_id, str) or vm_id in ("", ".", ".."):
+        return None
+    try:
+        return f"/api/vcenter/vm/{quote(vm_id, safe='')}{suffix}"
+    except UnicodeEncodeError:
+        return None
+
+
+def _tools_info(host: str, vm_id: str, token: str, ctx: ssl.SSLContext) -> tuple[str, str]:
+    """GET /api/vcenter/vm/{vm}/tools 로 (run_state, version_status)를 조회한다.
+
+    실패(404, 타임아웃, 잘못된 응답 등)하면 그 VM만 ``("", "")``로 두고 계속한다.
+    필드 형식이 문서와 다르면(run_state가 문자열이 아님, version_status가 null도 문자열도
+    아님) 응답 전체를 버린다. 형식이 틀린 응답으로 확정 판정을 내지 않기 위해서다.
+    """
+    path = _vm_path(vm_id, "/tools")
+    if path is None:
+        return "", ""
+    try:
+        data = api_get(host, path, token, ctx)
+    except (OSError, http.client.HTTPException, ValueError):
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    run_state = data.get("run_state")
+    version_status = data.get("version_status")
+    if not isinstance(run_state, str):
+        return "", ""
+    if version_status is None:   # 선택 필드: 서버가 모르면 빠지거나 null
+        version_status = ""
+    elif not isinstance(version_status, str):
+        return "", ""
+    return run_state, version_status
+
+
+def collect_vms(host: str, token: str, ctx: ssl.SSLContext, details: bool,
+                tools: bool = False) -> list[dict]:
     """전체 VM을 조회해 레코드 목록으로 반환한다.
 
     Args:
@@ -161,10 +260,13 @@ def collect_vms(host: str, token: str, ctx: ssl.SSLContext, details: bool) -> li
         token: ``login``으로 받은 세션 토큰.
         ctx: ``_ssl_context``로 만든 TLS 컨텍스트.
         details: True면 VM별 게스트 IP/호스트명까지 추가 조회한다(느림, Tools 필요).
+        tools: True면 켜진 VM마다 VMware Tools 상태를 조회해 ``tools_health``를 판정한다.
+            False면 tools 세 칸은 빈 문자열이다(CSV 열 구성은 같다).
 
     Returns:
         VM별 dict 레코드 리스트(vm_id/name/power_state/cpu/memory_mib/
-        ip_address/guest_hostname/health 키).
+        ip_address/guest_hostname/health/tools_run_state/tools_version_status/
+        tools_health 키).
 
     Raises:
         urllib.error.HTTPError: 목록 조회 HTTP 오류.
@@ -185,7 +287,19 @@ def collect_vms(host: str, token: str, ctx: ssl.SSLContext, details: bool) -> li
             "ip_address": "",
             "guest_hostname": "",
             "health": assess_health(vm.get("power_state", "")),
+            "tools_run_state": "",
+            "tools_version_status": "",
+            "tools_health": "",
         }
+        if tools:
+            power_state = rec["power_state"]
+            if power_state == "POWERED_ON":
+                rec["tools_run_state"], rec["tools_version_status"] = _tools_info(
+                    host, vm.get("vm", ""), token, ctx
+                )
+            rec["tools_health"] = assess_tools(
+                power_state, rec["tools_run_state"], rec["tools_version_status"]
+            )
         if details:
             rec["ip_address"], rec["guest_hostname"] = _guest_identity(
                 host, vm.get("vm", ""), token, ctx
@@ -196,10 +310,9 @@ def collect_vms(host: str, token: str, ctx: ssl.SSLContext, details: bool) -> li
 
 def _guest_identity(host: str, vm_id: str, token: str, ctx: ssl.SSLContext) -> tuple[str, str]:
     """게스트 IP/호스트명을 조회한다 (VMware Tools 필요 — 없으면 빈값)."""
-    if not vm_id:
+    path = _vm_path(vm_id, "/guest/identity")
+    if path is None:
         return "", ""
-    # vm_id는 서버 응답 값이다. 경로 한 칸으로만 쓰이도록 '/', '?' 등을 인코딩한다.
-    path = f"/api/vcenter/vm/{quote(str(vm_id), safe='')}/guest/identity"
     try:
         data = api_get(host, path, token, ctx)
     except (OSError, http.client.HTTPException, ValueError):
@@ -210,24 +323,32 @@ def _guest_identity(host: str, vm_id: str, token: str, ctx: ssl.SSLContext) -> t
     return str(data.get("ip_address") or ""), str(data.get("host_name") or "")
 
 
-def summarize(records: list[dict]) -> str:
-    """상태별 개수 요약 문자열 (예: running=12  stopped=3)."""
+def summarize(records: list[dict], key: str = "health") -> str:
+    """``key`` 값별 개수 요약 문자열 (예: running=12  stopped=3). 빈 값은 세지 않는다."""
     counts: dict[str, int] = {}
     for r in records:
-        counts[r["health"]] = counts.get(r["health"], 0) + 1
+        value = r.get(key, "")
+        if value == "":
+            continue
+        counts[value] = counts.get(value, 0) + 1
     return "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
 
 
 def print_table(records: list[dict]) -> None:
     """수집 결과를 콘솔에 정렬된 표로 출력한다."""
-    cols = [("name", 28), ("power_state", 12), ("health", 9),
-            ("ip_address", 16), ("vm_id", 12)]
+    with_tools = any(r.get("tools_health") for r in records)
+    cols = [("name", 28), ("power_state", 12), ("health", 9)]
+    if with_tools:
+        cols.append(("tools_health", 19))
+    cols += [("ip_address", 16), ("vm_id", 12)]
     header = "  ".join(f"{t:<{w}}" for t, w in cols)
     print(header)
     print("-" * len(header))
     for r in sorted(records, key=lambda x: (x["health"], x["name"])):
         print("  ".join(f"{str(r[c])[:w]:<{w}}" for c, w in cols))
     print(f"\n총 {len(records)}대  |  " + summarize(records))
+    if with_tools:
+        print("Tools  |  " + summarize(records, "tools_health"))
 
 
 def csv_safe(value: Any) -> Any:
@@ -246,7 +367,9 @@ def write_csv(records: list[dict], path: str) -> None:
     """엑셀에서 한글이 안 깨지도록 utf-8-sig로 저장한다. 문자열 셀은 ``csv_safe``를 거친다."""
     if not records:
         return
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+    # 짝 없는 서로게이트(JSON의 "\ud800" 등)는 UTF-8로 못 쓴다. 파일이 반쯤 쓰이다 멈추지 않게
+    # 역슬래시 표기 그대로 남긴다.
+    with open(path, "w", newline="", encoding="utf-8-sig", errors="backslashreplace") as f:
         writer = csv.DictWriter(f, fieldnames=list(records[0].keys()))
         writer.writeheader()
         writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in records)
@@ -285,6 +408,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="vCenter VM 인벤토리 수집 (읽기 전용, 의존성 0)")
     parser.add_argument("--details", action="store_true",
                         help="게스트 IP/호스트명까지 조회 (VMware Tools 필요, 느림)")
+    parser.add_argument("--tools", action="store_true",
+                        help="켜진 VM의 VMware Tools 실행, 버전 상태를 조회해 판정 (VM당 요청 1건)")
     parser.add_argument("--csv", metavar="PATH", help="결과를 CSV로도 저장")
     args = parser.parse_args()
 
@@ -298,7 +423,7 @@ def main() -> None:
     token = None
     try:
         token = login(host, user, password, ctx)
-        records = collect_vms(host, token, ctx, args.details)
+        records = collect_vms(host, token, ctx, args.details, args.tools)
     except error.HTTPError as e:
         hint = "인증 실패 — 계정/비번 확인" if e.code == 401 else "URL/권한/스키마(/api vs /rest) 확인"
         sys.exit(f"API 오류 {e.code}: {e.reason} ({hint})")
