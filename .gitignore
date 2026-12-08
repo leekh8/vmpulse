@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 실행 결과 CSV (회사 VM 이름, IP 가 들어간다. 공개 저장소에 올라가지 않게)
+*.csv
