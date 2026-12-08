@@ -20,12 +20,25 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import http.client
 import json
 import os
+import re
 import ssl
 import sys
 from typing import Any
 from urllib import request, error
+from urllib.parse import quote
+
+# 요청 하나가 응답 없이 기다리는 최대 시간(초). 없으면 멈춘 vCenter에서 영원히 대기한다.
+DEFAULT_TIMEOUT = 30
+
+# 호스트명, IPv4, [IPv6] + 선택 포트만 허용한다. '/', '@', '?', '#' 이 섞이면 URL 경로나
+# 접속 대상(userinfo@host)이 바뀌므로 설정 단계에서 막는다.
+_HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
+
+# 스프레드시트가 수식으로 해석하는 첫 글자(OWASP CSV Injection).
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def load_env(path: str = ".env") -> None:
@@ -38,22 +51,54 @@ def load_env(path: str = ".env") -> None:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip())
+            key, value = key.strip(), value.strip()
+            if not key:
+                continue
+            # KEY="value" / KEY='value' 의 바깥 따옴표는 값이 아니다(비밀번호에 따옴표가 붙어 인증 실패).
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            os.environ.setdefault(key, value)
 
 
-def _ssl_context(insecure: bool) -> ssl.SSLContext | None:
-    """insecure=True면 인증서 검증을 끈 SSL 컨텍스트를, 아니면 None(기본 검증)을 반환한다."""
-    return ssl._create_unverified_context() if insecure else None
+def _ssl_context(insecure: bool, cafile: str | None = None) -> ssl.SSLContext:
+    """TLS 컨텍스트를 만든다.
+
+    기본은 시스템 CA로 인증서와 호스트명을 검증한다. ``cafile``을 주면 그 CA 번들로
+    검증한다(사내 CA, 자체 서명 인증서를 검증한 채로 쓰는 방법). ``insecure=True``일
+    때만 검증을 끈다.
+    """
+    if insecure:
+        return ssl._create_unverified_context()
+    return ssl.create_default_context(cafile=cafile)
 
 
-def login(host: str, user: str, password: str, insecure: bool) -> str:
+class _NoRedirect(request.HTTPRedirectHandler):
+    """리다이렉트를 따라가지 않는다.
+
+    urllib은 리다이렉트할 때 Authorization, vmware-api-session-id 헤더를 새 주소로
+    그대로 보낸다(다른 호스트여도). 자격증명이 담긴 요청이므로 리다이렉트는 오류로 처리한다.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise error.HTTPError(req.full_url, code, f"리다이렉트 거부 -> {newurl}", headers, fp)
+
+
+def _open(req: request.Request, ctx: ssl.SSLContext, timeout: float = DEFAULT_TIMEOUT) -> Any:
+    """리다이렉트를 막고 타임아웃을 건 채로 요청을 보내고 JSON 본문을 반환한다(빈 본문은 None)."""
+    opener = request.build_opener(request.HTTPSHandler(context=ctx), _NoRedirect)
+    with opener.open(req, timeout=timeout) as resp:
+        body = resp.read()
+    return json.loads(body.decode("utf-8")) if body else None
+
+
+def login(host: str, user: str, password: str, ctx: ssl.SSLContext) -> str:
     """세션을 생성하고 API 세션 토큰을 반환한다.
 
     Args:
         host: vCenter 호스트(FQDN/IP).
         user: 로그인 계정 (예: administrator@vsphere.local).
         password: 계정 비밀번호.
-        insecure: True면 TLS 인증서 검증을 생략한다.
+        ctx: ``_ssl_context``로 만든 TLS 컨텍스트.
 
     Returns:
         이후 요청의 ``vmware-api-session-id`` 헤더에 쓸 세션 토큰 문자열.
@@ -61,20 +106,32 @@ def login(host: str, user: str, password: str, insecure: bool) -> str:
     Raises:
         urllib.error.HTTPError: 인증 실패(401) 등 HTTP 오류.
         urllib.error.URLError: 접속/네트워크/인증서 오류.
+        ValueError: 응답이 세션 토큰 문자열이 아닐 때.
     """
     url = f"https://{host}/api/session"
     cred = base64.b64encode(f"{user}:{password}".encode()).decode()
     req = request.Request(url, method="POST", headers={"Authorization": f"Basic {cred}"})
-    with request.urlopen(req, context=_ssl_context(insecure)) as resp:
-        return json.loads(resp.read().decode())
+    token = _open(req, ctx)
+    if not isinstance(token, str) or not token:
+        raise ValueError("세션 응답이 토큰 문자열이 아닙니다")
+    return token
 
 
-def api_get(host: str, path: str, token: str, insecure: bool) -> Any:
+def logout(host: str, token: str, ctx: ssl.SSLContext) -> None:
+    """세션을 삭제한다. 실패해도 예외를 내지 않는다(세션은 서버 유휴 타임아웃으로도 만료된다)."""
+    req = request.Request(f"https://{host}/api/session", method="DELETE",
+                          headers={"vmware-api-session-id": token})
+    try:
+        _open(req, ctx)
+    except (OSError, http.client.HTTPException, ValueError):
+        pass
+
+
+def api_get(host: str, path: str, token: str, ctx: ssl.SSLContext) -> Any:
     """세션 토큰으로 GET 요청을 보내고 JSON을 반환한다."""
     req = request.Request(f"https://{host}{path}",
                           headers={"vmware-api-session-id": token})
-    with request.urlopen(req, context=_ssl_context(insecure)) as resp:
-        return json.loads(resp.read().decode())
+    return _open(req, ctx)
 
 
 def assess_health(power_state: str) -> str:
@@ -96,13 +153,13 @@ def assess_health(power_state: str) -> str:
     }.get(power_state, "unknown")
 
 
-def collect_vms(host: str, token: str, insecure: bool, details: bool) -> list[dict]:
+def collect_vms(host: str, token: str, ctx: ssl.SSLContext, details: bool) -> list[dict]:
     """전체 VM을 조회해 레코드 목록으로 반환한다.
 
     Args:
         host: vCenter 호스트(FQDN/IP).
         token: ``login``으로 받은 세션 토큰.
-        insecure: True면 TLS 인증서 검증을 생략한다.
+        ctx: ``_ssl_context``로 만든 TLS 컨텍스트.
         details: True면 VM별 게스트 IP/호스트명까지 추가 조회한다(느림, Tools 필요).
 
     Returns:
@@ -112,8 +169,11 @@ def collect_vms(host: str, token: str, insecure: bool, details: bool) -> list[di
     Raises:
         urllib.error.HTTPError: 목록 조회 HTTP 오류.
         urllib.error.URLError: 접속/네트워크 오류.
+        ValueError: 목록 응답이 VM 객체 배열이 아닐 때.
     """
-    vms = api_get(host, "/api/vcenter/vm", token, insecure)
+    vms = api_get(host, "/api/vcenter/vm", token, ctx)
+    if not isinstance(vms, list) or not all(isinstance(vm, dict) for vm in vms):
+        raise ValueError("VM 목록 응답이 객체 배열이 아닙니다")
     records = []
     for vm in vms:
         rec = {
@@ -128,19 +188,26 @@ def collect_vms(host: str, token: str, insecure: bool, details: bool) -> list[di
         }
         if details:
             rec["ip_address"], rec["guest_hostname"] = _guest_identity(
-                host, vm.get("vm", ""), token, insecure
+                host, vm.get("vm", ""), token, ctx
             )
         records.append(rec)
     return records
 
 
-def _guest_identity(host: str, vm_id: str, token: str, insecure: bool) -> tuple[str, str]:
+def _guest_identity(host: str, vm_id: str, token: str, ctx: ssl.SSLContext) -> tuple[str, str]:
     """게스트 IP/호스트명을 조회한다 (VMware Tools 필요 — 없으면 빈값)."""
+    if not vm_id:
+        return "", ""
+    # vm_id는 서버 응답 값이다. 경로 한 칸으로만 쓰이도록 '/', '?' 등을 인코딩한다.
+    path = f"/api/vcenter/vm/{quote(str(vm_id), safe='')}/guest/identity"
     try:
-        data = api_get(host, f"/api/vcenter/vm/{vm_id}/guest/identity", token, insecure)
-        return data.get("ip_address", "") or "", data.get("host_name", "") or ""
-    except (error.HTTPError, error.URLError):
-        return "", ""   # Tools 미설치/미실행, 일시 네트워크 오류 등 — 해당 VM만 건너뜀
+        data = api_get(host, path, token, ctx)
+    except (OSError, http.client.HTTPException, ValueError):
+        # Tools 미설치/미실행, 타임아웃, 잘못된 응답 등이면 해당 VM만 건너뛴다.
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    return str(data.get("ip_address") or ""), str(data.get("host_name") or "")
 
 
 def summarize(records: list[dict]) -> str:
@@ -163,25 +230,37 @@ def print_table(records: list[dict]) -> None:
     print(f"\n총 {len(records)}대  |  " + summarize(records))
 
 
+def csv_safe(value: Any) -> Any:
+    """스프레드시트가 수식으로 실행하지 않도록 문자열 셀 앞에 작은따옴표를 붙인다.
+
+    VM 이름은 vCenter 사용자가, 게스트 호스트명은 게스트 OS가 정하는 값이라 믿을 수 없다.
+    ``=HYPERLINK(...)`` 같은 값이 그대로 들어가면 CSV를 연 사람의 엑셀에서 실행된다.
+    앞쪽 공백 뒤에 오는 수식 문자도 막는다. 문자열이 아닌 값(cpu 개수 등)은 그대로 둔다.
+    """
+    if isinstance(value, str) and value.lstrip(" ").startswith(_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def write_csv(records: list[dict], path: str) -> None:
-    """엑셀에서 한글이 안 깨지도록 utf-8-sig로 저장한다."""
+    """엑셀에서 한글이 안 깨지도록 utf-8-sig로 저장한다. 문자열 셀은 ``csv_safe``를 거친다."""
     if not records:
         return
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=list(records[0].keys()))
         writer.writeheader()
-        writer.writerows(records)
+        writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in records)
 
 
-def load_config() -> tuple[str, str, str, bool]:
+def load_config() -> tuple[str, str, str, bool, str | None]:
     """.env에서 접속 정보를 로드한다 (누락 시 명확한 에러).
 
     Returns:
-        ``(host, user, password, insecure)`` 튜플.
+        ``(host, user, password, insecure, cafile)`` 튜플.
 
     Raises:
         SystemExit: VCENTER_HOST/VCENTER_USER/VCENTER_PASSWORD 중 하나라도
-            비어 있으면 안내 메시지와 함께 종료한다.
+            비어 있거나 VCENTER_HOST 형식이 잘못됐으면 안내 메시지와 함께 종료한다.
     """
     load_env()
     host = os.getenv("VCENTER_HOST")
@@ -191,8 +270,15 @@ def load_config() -> tuple[str, str, str, bool]:
     if not (host and user and password):
         sys.exit("VCENTER_HOST / VCENTER_USER / VCENTER_PASSWORD를 .env에 설정하세요. "
                  "(.env.example을 복사해 .env로 만든 뒤 값을 채우면 됩니다.)")
-    insecure = os.getenv("VCENTER_INSECURE", "true").lower() in ("1", "true", "yes")
-    return host, user, password, insecure
+    if not _HOST_RE.match(host):
+        sys.exit("VCENTER_HOST는 호스트명 또는 IP(선택 :포트)만 적습니다. "
+                 "https://, 경로, 계정@ 은 넣지 마세요.")
+    # 기본은 검증한다. 끄려면 VCENTER_INSECURE=true 를 명시해야 한다.
+    insecure = os.getenv("VCENTER_INSECURE", "false").strip().lower() in ("1", "true", "yes")
+    cafile = os.getenv("VCENTER_CA_FILE") or None
+    if cafile and not os.path.isfile(cafile):
+        sys.exit(f"VCENTER_CA_FILE 파일이 없습니다: {cafile}")
+    return host, user, password, insecure, cafile
 
 
 def main() -> None:
@@ -202,19 +288,32 @@ def main() -> None:
     parser.add_argument("--csv", metavar="PATH", help="결과를 CSV로도 저장")
     args = parser.parse_args()
 
-    host, user, password, insecure = load_config()
+    host, user, password, insecure, cafile = load_config()
+    if insecure:
+        print("경고: VCENTER_INSECURE=true 이므로 TLS 인증서 검증을 끕니다. 중간자가 계정과 세션 "
+              "토큰을 가로챌 수 있습니다. 자체 서명 인증서라면 VCENTER_CA_FILE을 쓰세요.",
+              file=sys.stderr)
+    ctx = _ssl_context(insecure, cafile)
     print(f"vCenter 접속 중: {host} ...", file=sys.stderr)
+    token = None
     try:
-        token = login(host, user, password, insecure)
-        records = collect_vms(host, token, insecure, args.details)
+        token = login(host, user, password, ctx)
+        records = collect_vms(host, token, ctx, args.details)
     except error.HTTPError as e:
         hint = "인증 실패 — 계정/비번 확인" if e.code == 401 else "URL/권한/스키마(/api vs /rest) 확인"
         sys.exit(f"API 오류 {e.code}: {e.reason} ({hint})")
     except error.URLError as e:
         sys.exit(f"접속 실패: {e.reason} (VCENTER_HOST/네트워크/인증서 확인)")
-    except json.JSONDecodeError:
-        sys.exit("응답을 JSON으로 해석하지 못했습니다 — vCenter가 아닌 "
+    except (OSError, http.client.HTTPException) as e:
+        # 응답 읽기 중 타임아웃, 연결 끊김 등은 URLError로 감싸지지 않고 그대로 올라온다.
+        sys.exit(f"통신 오류: {type(e).__name__}: {e} (네트워크/타임아웃 확인)")
+    except ValueError as e:
+        # JSONDecodeError, UnicodeDecodeError, 응답 형태 불일치 모두 ValueError 하위다.
+        sys.exit(f"응답을 해석하지 못했습니다: {e}. vCenter가 아닌 "
                  "프록시/로그인 페이지 응답일 수 있습니다 (VCENTER_HOST 확인).")
+    finally:
+        if token:
+            logout(host, token, ctx)
 
     print_table(records)
     if args.csv:
