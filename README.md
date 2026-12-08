@@ -33,8 +33,8 @@ python vcenter_inventory.py --csv out.csv
 ```text
 name                          power_state   health     ip_address        vm_id
 -------------------------------------------------------------------------------
-db-prod-01                    POWERED_ON    running    10.0.12.21        vm-1042
-web-prod-02                   POWERED_ON    running    10.0.12.22        vm-1043
+db-prod-01                    POWERED_ON    running    192.0.2.21        vm-1042
+web-prod-02                   POWERED_ON    running    192.0.2.22        vm-1043
 build-runner-07               POWERED_OFF   stopped                      vm-1190
 
 총 3대  |  running=2  stopped=1
@@ -49,6 +49,21 @@ based precision (`degraded` / `down`) is added in a later stage via the guest AP
 
 All environment-specific values live in `.env` (git-ignored). Nothing about any
 particular environment is hard-coded — see `.env.example`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VCENTER_HOST` | required | Hostname or IP, optional `:port`. No scheme, path or `user@` |
+| `VCENTER_USER`, `VCENTER_PASSWORD` | required | A read-only vCenter account is enough. Surrounding quotes are stripped |
+| `VCENTER_CA_FILE` | unset | PEM CA bundle to verify a private or self-signed vCenter certificate |
+| `VCENTER_INSECURE` | `false` | `true` disables TLS verification (prints a warning). Prefer `VCENTER_CA_FILE` |
+
+### Security behavior
+
+- TLS certificate and hostname verification are on by default. Turning them off needs an explicit `VCENTER_INSECURE=true`.
+- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed.
+- Redirects are refused, because `urllib` would resend the `Authorization` and session headers to the new location.
+- Every request has a 30 second timeout. The API session is deleted on exit, on success and on failure.
+- CSV cells that start with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` so a VM name or guest hostname cannot run as a spreadsheet formula.
 
 ## Roadmap
 
