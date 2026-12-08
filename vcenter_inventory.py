@@ -42,10 +42,11 @@ _HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
-def load_env(path: str = ".env") -> None:
-    """.env를 표준 라이브러리만으로 파싱해 환경변수로 주입한다(python-dotenv 불필요)."""
+def read_env(path: str) -> dict[str, str]:
+    """.env 파일을 dict로 읽는다(환경변수는 건드리지 않는다). 파일이 없으면 빈 dict."""
+    values: dict[str, str] = {}
     if not os.path.exists(path):
-        return
+        return values
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -58,7 +59,15 @@ def load_env(path: str = ".env") -> None:
             # KEY="value" / KEY='value' 의 바깥 따옴표는 값이 아니다(비밀번호에 따옴표가 붙어 인증 실패).
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
-            os.environ.setdefault(key, value)
+            values[key] = value
+    return values
+
+
+def load_env(path: str = ".env") -> None:
+    """.env를 표준 라이브러리만으로 파싱해 환경변수로 주입한다(python-dotenv 불필요).
+    이미 있는 환경변수가 이긴다."""
+    for key, value in read_env(path).items():
+        os.environ.setdefault(key, value)
 
 
 def _ssl_context(insecure: bool, cafile: str | None = None) -> ssl.SSLContext:
@@ -334,19 +343,22 @@ def summarize(records: list[dict], key: str = "health") -> str:
     return "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
 
 
-def print_table(records: list[dict]) -> None:
-    """수집 결과를 콘솔에 정렬된 표로 출력한다."""
+def print_table(records: list[dict], by_vcenter: bool = False) -> None:
+    """수집 결과를 콘솔에 정렬된 표로 출력한다. ``by_vcenter`` 면 vCenter 열과 대수 요약을 붙인다."""
     with_tools = any(r.get("tools_health") for r in records)
-    cols = [("name", 28), ("power_state", 12), ("health", 9)]
+    cols = [("vcenter", 22)] if by_vcenter else []
+    cols += [("name", 28), ("power_state", 12), ("health", 9)]
     if with_tools:
         cols.append(("tools_health", 19))
     cols += [("ip_address", 16), ("vm_id", 12)]
     header = "  ".join(f"{t:<{w}}" for t, w in cols)
     print(header)
     print("-" * len(header))
-    for r in sorted(records, key=lambda x: (x["health"], x["name"])):
-        print("  ".join(f"{str(r[c])[:w]:<{w}}" for c, w in cols))
+    for r in sorted(records, key=lambda x: (x.get("vcenter", ""), x["health"], x["name"])):
+        print("  ".join(f"{str(r.get(c, ''))[:w]:<{w}}" for c, w in cols))
     print(f"\n총 {len(records)}대  |  " + summarize(records))
+    if by_vcenter:
+        print("vCenter  |  " + summarize(records, "vcenter"))
     if with_tools:
         print("Tools  |  " + summarize(records, "tools_health"))
 
@@ -375,8 +387,14 @@ def write_csv(records: list[dict], path: str) -> None:
         writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in records)
 
 
-def load_config() -> tuple[str, str, str, bool, str | None]:
+def load_config(path: str = ".env",
+                file_only: bool = False) -> tuple[str, str, str, bool, str | None]:
     """.env에서 접속 정보를 로드한다 (누락 시 명확한 에러).
+
+    Args:
+        path: 읽을 .env 파일.
+        file_only: True면 그 파일의 값만 쓴다. vCenter 여러 대를 돌릴 때 켠다.
+            환경변수를 섞으면 첫 파일 값이나 셸의 값이 다른 vCenter에 새어 들어간다.
 
     Returns:
         ``(host, user, password, insecure, cafile)`` 튜플.
@@ -385,20 +403,27 @@ def load_config() -> tuple[str, str, str, bool, str | None]:
         SystemExit: VCENTER_HOST/VCENTER_USER/VCENTER_PASSWORD 중 하나라도
             비어 있거나 VCENTER_HOST 형식이 잘못됐으면 안내 메시지와 함께 종료한다.
     """
-    load_env()
-    host = os.getenv("VCENTER_HOST")
-    user = os.getenv("VCENTER_USER")
-    password = os.getenv("VCENTER_PASSWORD")
+    if file_only:
+        if not os.path.isfile(path):
+            sys.exit(f"설정 파일이 없습니다: {path}")
+        values = read_env(path)
+        get = values.get
+    else:
+        load_env(path)
+        get = os.getenv
+    host = get("VCENTER_HOST")
+    user = get("VCENTER_USER")
+    password = get("VCENTER_PASSWORD")
     # and 체인으로 검사해야 이후 코드에서 None이 아닌 str로 타입이 좁혀진다(정적 검사 통과).
     if not (host and user and password):
-        sys.exit("VCENTER_HOST / VCENTER_USER / VCENTER_PASSWORD를 .env에 설정하세요. "
-                 "(.env.example을 복사해 .env로 만든 뒤 값을 채우면 됩니다.)")
+        sys.exit(f"VCENTER_HOST / VCENTER_USER / VCENTER_PASSWORD를 {path}에 설정하세요. "
+                 "(.env.example을 복사해 만든 뒤 값을 채우면 됩니다.)")
     if not _HOST_RE.match(host):
         sys.exit("VCENTER_HOST는 호스트명 또는 IP(선택 :포트)만 적습니다. "
                  "https://, 경로, 계정@ 은 넣지 마세요.")
     # 기본은 검증한다. 끄려면 VCENTER_INSECURE=true 를 명시해야 한다.
-    insecure = os.getenv("VCENTER_INSECURE", "false").strip().lower() in ("1", "true", "yes")
-    cafile = os.getenv("VCENTER_CA_FILE") or None
+    insecure = (get("VCENTER_INSECURE") or "false").strip().lower() in ("1", "true", "yes")
+    cafile = get("VCENTER_CA_FILE") or None
     if cafile and not os.path.isfile(cafile):
         sys.exit(f"VCENTER_CA_FILE 파일이 없습니다: {cafile}")
     return host, user, password, insecure, cafile
@@ -411,9 +436,45 @@ def main() -> None:
     parser.add_argument("--tools", action="store_true",
                         help="켜진 VM의 VMware Tools 실행, 버전 상태를 조회해 판정 (VM당 요청 1건)")
     parser.add_argument("--csv", metavar="PATH", help="결과를 CSV로도 저장")
+    parser.add_argument("--env", metavar="PATH", action="append",
+                        help="접속 정보 파일. vCenter가 여러 대면 대마다 파일을 만들어 여러 번 준다 "
+                             "(예: --env vc1.env --env vc2.env). 없으면 .env 하나")
     args = parser.parse_args()
 
-    host, user, password, insecure, cafile = load_config()
+    env_files = args.env or [".env"]
+    multi = len(env_files) > 1
+    records: list[dict] = []
+    failed: list[str] = []
+    for path in env_files:
+        try:
+            host, user, password, insecure, cafile = load_config(path, file_only=multi)
+            got = _collect_one(host, user, password, insecure, cafile, args)
+        except SystemExit as e:
+            if not multi:
+                raise
+            # 한 대가 안 돼도 나머지는 돌린다. 실패는 끝에 모아 알리고 종료 코드 1로 끝낸다.
+            failed.append(f"{path}: {e.code}")
+            print(f"[실패] {path}: {e.code}", file=sys.stderr)
+            continue
+        records += [{"vcenter": host, **r} for r in got]
+
+    if multi:
+        print_table(records, by_vcenter=True)
+    else:
+        print_table(records)
+    if args.csv:
+        if records:
+            write_csv(records, args.csv)
+            print(f"\nCSV 저장: {args.csv}", file=sys.stderr)
+        else:
+            print("\nCSV 미저장: 수집된 VM이 없습니다.", file=sys.stderr)
+    if failed:
+        sys.exit(f"vCenter {len(env_files)}대 중 {len(failed)}대 실패: " + " / ".join(failed))
+
+
+def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: str | None,
+                 args: argparse.Namespace) -> list[dict]:
+    """vCenter 한 대에 로그인해 VM 목록을 모으고 세션을 닫는다. 실패하면 SystemExit."""
     if insecure:
         print("경고: VCENTER_INSECURE=true 이므로 TLS 인증서 검증을 끕니다. 중간자가 계정과 세션 "
               "토큰을 가로챌 수 있습니다. 자체 서명 인증서라면 VCENTER_CA_FILE을 쓰세요.",
@@ -439,14 +500,7 @@ def main() -> None:
     finally:
         if token:
             logout(host, token, ctx)
-
-    print_table(records)
-    if args.csv:
-        if records:
-            write_csv(records, args.csv)
-            print(f"\nCSV 저장: {args.csv}", file=sys.stderr)
-        else:
-            print("\nCSV 미저장: 수집된 VM이 없습니다.", file=sys.stderr)
+    return records
 
 
 if __name__ == "__main__":
