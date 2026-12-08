@@ -1,35 +1,50 @@
-"""vCenter VM 인벤토리 수집 (읽기 전용, 외부 의존성 0).
+"""vCenter, ESXi VM 인벤토리 수집 (읽기 전용, 외부 의존성 0).
 
-vSphere(vCenter) REST API를 Python 표준 라이브러리(urllib)만으로 호출한다.
-pip install이 필요 없다 — pyvmomi 같은 SDK를 쓰지 않으므로 어떤 패키지도
-설치하지 않는다. 이 단계에서는 외부 저장소(구글 시트 등)에 아무것도 쓰지 않는다.
+Python 표준 라이브러리(urllib, xml)만 쓴다. pip install이 필요 없다. pyvmomi 같은 SDK를
+쓰지 않으므로 어떤 패키지도 설치하지 않는다. 이 단계에서는 외부 저장소(구글 시트 등)에
+아무것도 쓰지 않는다.
+
+접속 대상에 따라 두 경로를 쓴다.
+    vCenter: vSphere Automation REST API (/api, vSphere 7.0 U2+). 더 구버전이면
+        /rest/com/vmware/... 경로를 써야 한다(README 참고).
+    단독 ESXi: REST API가 없으므로 vSphere Web Services(vim25 SOAP, /sdk)를 쓴다.
+기본은 인증 없는 RetrieveServiceContent 응답의 about.apiType 으로 자동 선택한다
+(VCENTER_API=auto|rest|soap).
 
 접속 정보는 .env에서 로드한다(.env.example 참고). 코드에는 어떤 환경
 특정 값도 하드코딩하지 않는다.
-
-vSphere 7.0 U2+ 의 /api 경로를 사용한다. 더 구버전이면 /rest/com/vmware/...
-경로를 써야 한다(README 참고).
 
 사용:
     python vcenter_inventory.py                  # VM 목록 + 전원 상태
     python vcenter_inventory.py --details        # 게스트 IP/호스트명까지 (Tools 필요, 느림)
     python vcenter_inventory.py --tools          # 켜진 VM의 VMware Tools 상태와 판정
     python vcenter_inventory.py --csv out.csv
+    python vcenter_inventory.py --env a.env --env b.env   # 여러 대
+    python vcenter_inventory.py --show-cert      # 인증서 확인 후 종료(로그인 안 함)
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import csv
+import hashlib
+import hmac
 import http.client
+import http.cookies
 import json
 import os
 import re
+import socket
 import ssl
 import sys
-from typing import Any
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from typing import Any, NamedTuple
 from urllib import request, error
 from urllib.parse import quote
+from xml.parsers import expat
+from xml.sax.saxutils import escape, quoteattr
 
 # 요청 하나가 응답 없이 기다리는 최대 시간(초). 없으면 멈춘 vCenter에서 영원히 대기한다.
 DEFAULT_TIMEOUT = 30
@@ -70,16 +85,175 @@ def load_env(path: str = ".env") -> None:
         os.environ.setdefault(key, value)
 
 
-def _ssl_context(insecure: bool, cafile: str | None = None) -> ssl.SSLContext:
+def _ssl_context(insecure: bool, cafile: str | None = None,
+                 pin_sha256: str | None = None) -> ssl.SSLContext:
     """TLS 컨텍스트를 만든다.
 
     기본은 시스템 CA로 인증서와 호스트명을 검증한다. ``cafile``을 주면 그 CA 번들로
-    검증한다(사내 CA, 자체 서명 인증서를 검증한 채로 쓰는 방법). ``insecure=True``일
-    때만 검증을 끈다.
+    검증한다(사내 CA, 자체 서명 인증서를 검증한 채로 쓰는 방법). ``pin_sha256``을 주면
+    체인, 호스트명 검증 대신 서버 leaf 인증서의 SHA-256 지문을 비교한다(``insecure``,
+    ``cafile``보다 우선한다). ``insecure=True``일 때만 검증을 끈다.
     """
+    if pin_sha256:
+        return _PinnedContext.create(pin_sha256)
     if insecure:
         return ssl._create_unverified_context()
     return ssl.create_default_context(cafile=cafile)
+
+
+def normalize_fingerprint(value: str) -> str | None:
+    """SHA-256 지문 문자열을 소문자 hex 64자로 바꾼다. 형식이 틀리면 None.
+
+    콜론, 공백은 있어도 되고 대소문자는 가리지 않는다(브라우저, openssl 출력 그대로 붙여 넣기).
+    """
+    hexstr = re.sub(r"[\s:]", "", value).lower()
+    return hexstr if re.fullmatch(r"[0-9a-f]{64}", hexstr) else None
+
+
+def format_fingerprint(hexstr: str) -> str:
+    """``ab12...`` 를 ``AB:12:...`` 로 표시한다."""
+    return ":".join(hexstr[i:i + 2] for i in range(0, len(hexstr), 2)).upper()
+
+
+class CertPinMismatch(ssl.SSLCertVerificationError):
+    """서버 인증서 지문이 VCENTER_CERT_SHA256 과 다르다. 요청은 한 바이트도 보내지 않았다."""
+
+
+class _PinnedContext(ssl.SSLContext):
+    """핸드셰이크 직후 leaf 인증서 SHA-256 지문을 비교하는 TLS 컨텍스트.
+
+    http.client는 연결마다 ``context.wrap_socket``을 부르고, 핸드셰이크가 끝난 소켓에
+    요청을 쓴다. 여기서 지문을 비교하고 다르면 소켓을 닫고 예외를 내므로 요청 바이트
+    (자격증명, 세션 쿠키 포함)는 나가지 않는다. 로그인, 조회, 로그아웃, REST, SOAP
+    모두 같은 컨텍스트를 쓰므로 모든 연결에 적용된다. 체인 검증과 호스트명 검사는
+    끄고 지문 비교가 그 자리를 대신한다(VMCA가 발급한 ESXi 인증서처럼 루트를 받을 수
+    없는 경우를 위한 방법이다).
+    """
+
+    pin_sha256: str = ""
+
+    @classmethod
+    def create(cls, pin_sha256: str) -> "_PinnedContext":
+        pin = normalize_fingerprint(pin_sha256)
+        if pin is None:
+            raise ValueError("인증서 지문은 SHA-256 hex 64자여야 합니다")
+        ctx = cls(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.pin_sha256 = pin
+        return ctx
+
+    def wrap_socket(self, *args: Any, **kwargs: Any) -> ssl.SSLSocket:  # type: ignore[override]
+        ssock = super().wrap_socket(*args, **kwargs)
+        try:
+            der = ssock.getpeercert(binary_form=True)
+        except (OSError, ValueError):
+            der = None
+        observed = hashlib.sha256(der).hexdigest() if der else ""
+        if not observed or not hmac.compare_digest(observed, self.pin_sha256):
+            ssock.close()
+            shown = format_fingerprint(observed) if observed else "(인증서 없음)"
+            raise CertPinMismatch(
+                f"인증서 지문 불일치. 기대 {format_fingerprint(self.pin_sha256)}, "
+                f"실제 {shown}. 요청을 보내지 않았습니다. 인증서 교체인지 중간자인지 다른 경로"
+                "(ESXi Shell의 /etc/vmware/ssl/rui.crt 등)로 확인한 뒤에만 VCENTER_CERT_SHA256을 갱신하세요.")
+        return ssock
+
+
+def _split_host(host: str) -> tuple[str, int]:
+    """``host``, ``host:port``, ``[v6]``, ``[v6]:port`` 를 (호스트, 포트)로 나눈다. 기본 443."""
+    m = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\](?::(\d{1,5}))?", host)
+    if m:
+        name, port = m.group(1), m.group(2)
+    elif ":" in host:
+        name, port = host.rsplit(":", 1)
+    else:
+        name, port = host, None
+    port_num = int(port) if port else 443
+    if not 0 < port_num < 65536:
+        raise ValueError(f"포트 범위 밖: {port_num}")
+    return name, port_num
+
+
+def fetch_peer_cert(host: str, timeout: float = DEFAULT_TIMEOUT) -> bytes:
+    """TLS 핸드셰이크만 하고 서버가 내민 leaf 인증서(DER)를 반환한다. HTTP 요청은 보내지 않는다."""
+    name, port = _split_host(host)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE   # 보여주기만 한다. 신뢰 판단은 사람이 다른 경로로 한다.
+    with socket.create_connection((name, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=name) as ssock:
+            der = ssock.getpeercert(binary_form=True)
+    if not der:
+        raise ValueError("서버가 인증서를 보내지 않았습니다")
+    return der
+
+
+def describe_cert(der: bytes) -> dict:
+    """DER 인증서를 ``ssl.getpeercert()`` 형태의 dict로 푼다. 풀 수 없으면 빈 dict.
+
+    표준 라이브러리에 공개된 DER 해석기가 없어 CPython 내부 ``_ssl._test_decode_cert``
+    (PEM 파일 경로를 받는다)를 쓴다. 없는 빌드에서는 지문만 표시한다.
+    """
+    decode = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
+    if decode is None:
+        return {}
+    fd, path = tempfile.mkstemp(suffix=".pem")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(ssl.DER_cert_to_PEM_cert(der))
+        return decode(path)
+    except (OSError, ValueError, ssl.SSLError):
+        return {}
+    finally:
+        os.unlink(path)
+
+
+def _printable(value: Any, limit: int = 300) -> str:
+    """서버가 정한 문자열을 터미널에 찍기 전에 제어문자(줄바꿈, ESC 등)를 ``?``로 바꾸고 자른다."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", str(value))[:limit]
+
+
+def _fmt_name(name: Any) -> str:
+    """getpeercert()의 subject/issuer(RDN 튜플의 튜플)를 ``CN=..., DC=...`` 로."""
+    short = {"commonName": "CN", "domainComponent": "DC", "organizationName": "O",
+             "organizationalUnitName": "OU", "countryName": "C", "localityName": "L",
+             "stateOrProvinceName": "ST", "emailAddress": "emailAddress"}
+    try:
+        return _printable(", ".join(f"{short.get(k, k)}={v}" for rdn in name for k, v in rdn))
+    except (TypeError, ValueError):
+        return ""
+
+
+def show_cert(host: str, pin: str | None = None) -> str:
+    """서버 인증서의 주체, 발급자, SAN, 유효기간, SHA-256 지문을 사람이 읽을 문자열로 만든다."""
+    der = fetch_peer_cert(host)
+    fp = hashlib.sha256(der).hexdigest()
+    info = describe_cert(der)
+    lines = [f"host        {host}"]
+    if info:
+        san = _printable(", ".join(f"{k}:{v}" for k, v in info.get("subjectAltName", ())))
+        lines += [f"subject     {_fmt_name(info.get('subject', ()))}",
+                  f"issuer      {_fmt_name(info.get('issuer', ()))}",
+                  f"SAN         {san or '(없음)'}",
+                  f"notBefore   {_printable(info.get('notBefore', ''))}"]
+        not_after = _printable(info.get("notAfter", ""))
+        try:
+            days = int((ssl.cert_time_to_seconds(not_after) - time.time()) // 86400)
+            lines.append(f"notAfter    {not_after}  (남은 {days}일)")
+        except (ValueError, TypeError):
+            lines.append(f"notAfter    {not_after}")
+    else:
+        lines.append("(인증서 내용을 풀지 못해 지문만 표시합니다)")
+    lines.append(f"SHA-256     {format_fingerprint(fp)}")
+    if pin:
+        lines.append("pin         " + ("일치" if hmac.compare_digest(fp, pin) else "불일치"))
+    lines += ["",
+              "이 지문을 네트워크 밖의 다른 경로(ESXi Shell에서 /etc/vmware/ssl/rui.crt 의 지문, "
+              "vCenter의 호스트 인증서 정보 등)로 대조한 뒤에만 .env에 넣으세요:",
+              f"VCENTER_CERT_SHA256={format_fingerprint(fp)}"]
+    return "\n".join(lines)
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -332,6 +506,436 @@ def _guest_identity(host: str, vm_id: str, token: str, ctx: ssl.SSLContext) -> t
     return str(data.get("ip_address") or ""), str(data.get("host_name") or "")
 
 
+# ---------------------------------------------------------------------------
+# vSphere Web Services (vim25 SOAP) 백엔드: 단독 ESXi용
+#
+# 요소, 속성 이름의 근거(vSphere Web Services API 7.0 레퍼런스):
+#   ServiceInstance.RetrieveServiceContent (System.Anonymous, 인증 불필요)
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.ServiceInstance.html
+#   AboutInfo.apiType = "HostAgent" | "VirtualCenter"
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.AboutInfo.html
+#   SessionManager.Login(_this, userName, password, locale?), Logout(_this), 실패 시 InvalidLogin
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.SessionManager.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.fault.InvalidLogin.html
+#   ViewManager.CreateContainerView(_this, container, type[], recursive)
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.view.ViewManager.html
+#   ContainerView(ManagedObjectView).view, View.DestroyView(_this)
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.view.ContainerView.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.view.View.html
+#   PropertyCollector.RetrievePropertiesEx(_this, specSet[], options),
+#   ContinueRetrievePropertiesEx(_this, token)
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.html
+#   WSDL 순서: PropertyFilterSpec(propSet, objectSet), PropertySpec(type, all, pathSet),
+#   ObjectSpec(obj, skip, selectSet), TraversalSpec(name, type, path, skip, selectSet),
+#   RetrieveResult(objects[], token?), ObjectContent(obj, propSet[], missingSet[]),
+#   DynamicProperty(name, val), RetrieveOptions.maxObjects
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.FilterSpec.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.PropertySpec.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.ObjectSpec.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.TraversalSpec.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.RetrieveResult.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.ObjectContent.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.DynamicProperty.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vmodl.query.PropertyCollector.RetrieveOptions.html
+#   VM 속성: name, runtime.powerState, config.hardware.numCPU / memoryMB,
+#   guest.ipAddress / hostName / toolsRunningStatus / toolsVersionStatus2
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.VirtualMachine.PowerState.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.vm.VirtualHardware.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.vm.GuestInfo.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.vm.GuestInfo.ToolsRunningStatus.html
+#     https://developer.broadcom.com/xapis/vsphere-web-services-api/7.0/vim.vm.GuestInfo.ToolsVersionStatus.html
+# 세션은 로그인 응답의 Set-Cookie(vmware_soap_session)로 유지된다(메모리에만 둔다).
+# 오류는 HTTP 500 + soapenv:Fault 이고 detail 아래 <XxxFault xsi:type="Xxx"> 로 온다
+# (ESXi 7.0.3에 인증 없는 호출로 확인한 형태).
+# ---------------------------------------------------------------------------
+_SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/"
+_VIM_NS = "urn:vim25"
+_XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+_SOAP_COOKIE = "vmware_soap_session"
+# 응답 하나의 최대 크기. 페이지당 VM 500대면 수백 KB 수준이라 넉넉하다. 넘으면 읽기를 멈춘다.
+MAX_SOAP_RESPONSE = 16 * 1024 * 1024
+_SOAP_PAGE_SIZE = 500          # RetrieveOptions.maxObjects
+_SOAP_MAX_PAGES = 10000        # 토큰이 끝나지 않는 서버에서 무한 반복하지 않도록
+_API_VERSION_RE = re.compile(r"^\d+(?:\.\d+){0,3}$")
+
+_VM_PROPS = (
+    "name",
+    "runtime.powerState",
+    "config.hardware.numCPU",
+    "config.hardware.memoryMB",
+    "guest.ipAddress",
+    "guest.hostName",
+    "guest.toolsRunningStatus",
+    "guest.toolsVersionStatus2",
+)
+
+# vim25 enum 값을 REST 백엔드가 쓰는 값으로 바꾼다. 그래야 assess_health, assess_tools를 그대로 쓴다.
+# 표에 없는 값은 원래 값 그대로 남기고 판정은 unknown / UNKNOWN 이 된다.
+_POWER_MAP = {"poweredOn": "POWERED_ON", "poweredOff": "POWERED_OFF", "suspended": "SUSPENDED"}
+_TOOLS_RUN_MAP = {
+    "guestToolsRunning": "RUNNING",
+    "guestToolsNotRunning": "NOT_RUNNING",
+    "guestToolsExecutingScripts": "EXECUTING_SCRIPTS",
+}
+# toolsVersionStatus2 -> REST Vm.Tools.VersionStatus. REST에는 NEED_UPGRADE가 없다.
+# guestToolsNeedUpgrade는 문서상 "설치됐지만 최신이 아님"이라 SUPPORTED_OLD(TOOLS_OUTDATED)로 본다.
+_TOOLS_VERSION_MAP = {
+    "guestToolsNotInstalled": "NOT_INSTALLED",
+    "guestToolsCurrent": "CURRENT",
+    "guestToolsUnmanaged": "UNMANAGED",
+    "guestToolsSupportedNew": "SUPPORTED_NEW",
+    "guestToolsSupportedOld": "SUPPORTED_OLD",
+    "guestToolsNeedUpgrade": "SUPPORTED_OLD",
+    "guestToolsTooOld": "TOO_OLD_UNSUPPORTED",
+    "guestToolsTooNew": "TOO_NEW",
+    "guestToolsBlacklisted": "BLACKLISTED",
+}
+
+
+class SoapFault(Exception):
+    """vim25 SOAP Fault. ``fault_type``은 xsi:type(예: InvalidLogin), ``message``는 faultstring."""
+
+    def __init__(self, fault_type: str, message: str) -> None:
+        super().__init__(f"{fault_type}: {message}")
+        self.fault_type = fault_type
+        self.message = message
+
+
+class _Reject(ValueError):
+    pass
+
+
+def _parse_xml(data: bytes) -> ET.Element:
+    """신뢰할 수 없는 XML을 파싱한다. DOCTYPE, 엔티티 선언, 외부 엔티티는 거부한다.
+
+    ElementTree 기본 파서는 내부 엔티티 확장(billion laughs)을 막지 않으므로 expat을 직접
+    만들어 DOCTYPE 자체를 거부한다. vim25 응답에는 DOCTYPE이 없다. 실패는 전부 ValueError다.
+    """
+    if len(data) > MAX_SOAP_RESPONSE:
+        raise ValueError("SOAP 응답이 너무 큽니다")
+    builder = ET.TreeBuilder()
+    parser = expat.ParserCreate(namespace_separator="}")
+
+    def name(n: str) -> str:
+        return "{" + n if "}" in n else n
+
+    def reject(*_: Any) -> None:
+        raise _Reject("DOCTYPE, 엔티티 선언은 허용하지 않습니다")
+
+    def start(tag: str, attrs: dict) -> None:
+        builder.start(name(tag), {name(k): v for k, v in attrs.items()})
+
+    parser.StartDoctypeDeclHandler = reject
+    parser.EntityDeclHandler = reject
+    parser.UnparsedEntityDeclHandler = reject
+    parser.ExternalEntityRefHandler = reject
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda tag: builder.end(name(tag))
+    parser.CharacterDataHandler = builder.data
+    parser.buffer_text = True
+    try:
+        parser.Parse(data, True)
+        root = builder.close()
+    except _Reject:
+        raise
+    except (expat.ExpatError, AssertionError, IndexError) as e:
+        # TreeBuilder는 짝이 안 맞는 태그 등에서 AssertionError/IndexError를 낼 수 있다.
+        raise ValueError(f"XML 파싱 실패: {e}") from None
+    return root
+
+
+def _vim(tag: str) -> str:
+    return f"{{{_VIM_NS}}}{tag}"
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _text(el: ET.Element | None, tag: str) -> str:
+    child = el.find(_vim(tag)) if el is not None else None
+    return (child.text or "") if child is not None else ""
+
+
+def _read_capped(fp: Any) -> bytes:
+    data = fp.read(MAX_SOAP_RESPONSE + 1)
+    if len(data) > MAX_SOAP_RESPONSE:
+        raise ValueError("SOAP 응답이 너무 큽니다")
+    return data
+
+
+def _soap_body(data: bytes) -> ET.Element:
+    """Envelope에서 Body의 첫 자식을 꺼낸다. Fault면 SoapFault."""
+    root = _parse_xml(data)
+    if root.tag != f"{{{_SOAP_NS}}}Envelope":
+        raise ValueError("SOAP Envelope가 아닙니다")
+    body = root.find(f"{{{_SOAP_NS}}}Body")
+    if body is None or len(body) == 0:
+        raise ValueError("SOAP Body가 비어 있습니다")
+    first = body[0]
+    if first.tag == f"{{{_SOAP_NS}}}Fault":
+        message = (first.findtext("faultstring") or "").strip()
+        fault_type = "Fault"
+        detail = first.find("detail")
+        if detail is not None and len(detail):
+            xsi_type = detail[0].get(f"{{{_XSI_NS}}}type") or ""
+            fault_type = xsi_type.rsplit(":", 1)[-1] or _local(detail[0].tag).removesuffix("Fault")
+        raise SoapFault(fault_type, message[:300])
+    return first
+
+
+def _envelope(inner: str) -> bytes:
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            f'<soapenv:Envelope xmlns:soapenv="{_SOAP_NS}" xmlns:xsi="{_XSI_NS}">'
+            f'<soapenv:Body>{inner}</soapenv:Body></soapenv:Envelope>').encode("utf-8")
+
+
+# XML 1.0에서 쓸 수 없는 문자(탭, LF, CR 외의 C0 제어문자, 서로게이트, U+FFFE/FFFF).
+_XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _xml_text(value: str, what: str) -> str:
+    """요소 내용으로 쓸 문자열을 이스케이프한다. CR은 파서가 LF로 바꾸므로 ``&#13;``로 보낸다.
+
+    XML로 나타낼 수 없는 문자가 있으면 ValueError(값 자체는 메시지에 넣지 않는다).
+    """
+    if _XML_INVALID.search(value):
+        raise ValueError(f"{what}에 XML로 보낼 수 없는 제어문자가 있습니다")
+    return escape(value, {"\r": "&#13;"})
+
+
+def _moref(tag: str, ref: tuple[str, str]) -> str:
+    """ManagedObjectReference 요소. 서버가 준 값도 이스케이프해 요청 XML 구조를 못 바꾸게 한다."""
+    return f"<{tag} type={quoteattr(ref[0])}>{_xml_text(ref[1], tag)}</{tag}>"
+
+
+def _ref(el: ET.Element | None) -> tuple[str, str]:
+    """응답의 moref 요소를 (type, value)로. 없거나 비면 ValueError."""
+    if el is None or not el.get("type") or not el.text:
+        raise ValueError("ManagedObjectReference가 없습니다")
+    return el.get("type", ""), el.text
+
+
+class SoapSession:
+    """SOAP 세션 상태. 쿠키는 메모리에만 두고 repr에도 넣지 않는다."""
+
+    def __init__(self, host: str, ctx: ssl.SSLContext, action: str) -> None:
+        self.host = host
+        self.ctx = ctx
+        self.action = action
+        self.cookie: str | None = None
+
+    def __repr__(self) -> str:
+        return f"SoapSession(host={self.host!r}, logged_in={self.cookie is not None})"
+
+    def call(self, inner: str) -> tuple[ET.Element, Any]:
+        """``/sdk``로 POST하고 (Body 첫 자식, 응답 헤더)를 반환한다.
+
+        Body 첫 자식이 ``{urn:vim25}<요청 이름>Response``가 아니면 ValueError다. 다른 응답을
+        빈 결과로 받아들여 목록 일부가 조용히 빠지지 않게 한다.
+        """
+        op = re.match(r"<(\w+) ", inner)
+        if op is None:
+            raise ValueError("SOAP 요청 이름을 알 수 없습니다")
+        expected = _vim(op.group(1) + "Response")
+        headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": self.action}
+        if self.cookie:
+            headers["Cookie"] = f"{_SOAP_COOKIE}={self.cookie}"
+        req = request.Request(f"https://{self.host}/sdk", data=_envelope(inner),
+                              method="POST", headers=headers)
+        opener = request.build_opener(request.HTTPSHandler(context=self.ctx), _NoRedirect)
+        try:
+            with opener.open(req, timeout=DEFAULT_TIMEOUT) as resp:
+                data = _read_capped(resp)
+                resp_headers = getattr(resp, "headers", None)
+        except error.HTTPError as e:
+            # vim25는 Fault를 HTTP 500 본문으로 준다. Fault로 해석되지 않으면 원래 오류를 낸다.
+            if e.code != 500 or e.fp is None:
+                raise
+            # 본문 읽기 중 타임아웃, 끊김(OSError, HTTPException)은 그대로 올려 보낸다.
+            # 자동 감지가 전송 오류를 "SOAP 아님"으로 오인해 REST로 넘어가지 않게 하기 위해서다.
+            fault_body = _read_capped(e)
+            try:
+                body = _soap_body(fault_body)
+            except SoapFault:
+                raise
+            except ValueError:
+                raise e from None
+            raise ValueError(f"HTTP 500인데 Fault가 아닌 응답: {_local(body.tag)}") from None
+        result = _soap_body(data)
+        if result.tag != expected:
+            raise ValueError(f"SOAP 응답 이름이 다릅니다: {_local(result.tag)}")
+        return result, resp_headers
+
+
+def retrieve_service_content(host: str, ctx: ssl.SSLContext) -> dict:
+    """인증 없이 RetrieveServiceContent를 부른다. about 정보와 필요한 관리 객체 moref를 반환한다."""
+    sess = SoapSession(host, ctx, "urn:vim25")
+    resp, _ = sess.call('<RetrieveServiceContent xmlns="urn:vim25">'
+                        '<_this type="ServiceInstance">ServiceInstance</_this>'
+                        '</RetrieveServiceContent>')
+    rv = resp.find(_vim("returnval"))
+    if rv is None:
+        raise ValueError("RetrieveServiceContent 응답 형식이 다릅니다")
+    about = rv.find(_vim("about"))
+    sc = {
+        "apiType": _text(about, "apiType"),
+        "apiVersion": _text(about, "apiVersion"),
+        "fullName": _text(about, "fullName"),
+    }
+    for key in ("rootFolder", "propertyCollector", "viewManager", "sessionManager"):
+        el = rv.find(_vim(key))
+        sc[key] = _ref(el) if el is not None else None
+    return sc
+
+
+def _soap_action(sc: dict) -> str:
+    version = sc.get("apiVersion", "")
+    return f"urn:vim25/{version}" if _API_VERSION_RE.match(version) else "urn:vim25"
+
+
+def soap_login(host: str, user: str, password: str, ctx: ssl.SSLContext,
+               sc: dict) -> SoapSession:
+    """SessionManager.Login. 성공하면 세션 쿠키를 가진 SoapSession을 반환한다.
+
+    Raises:
+        SoapFault: InvalidLogin 등.
+        ValueError: 필요한 관리 객체가 없거나 세션 쿠키가 오지 않았을 때.
+    """
+    if not (sc.get("sessionManager") and sc.get("rootFolder") and sc.get("propertyCollector")
+            and sc.get("viewManager")):
+        raise ValueError("ServiceContent에 sessionManager/rootFolder/propertyCollector/"
+                         "viewManager가 없습니다")
+    sess = SoapSession(host, ctx, _soap_action(sc))
+    _, headers = sess.call(
+        '<Login xmlns="urn:vim25">' + _moref("_this", sc["sessionManager"])
+        + f"<userName>{_xml_text(user, 'VCENTER_USER')}</userName>"
+        + f"<password>{_xml_text(password, 'VCENTER_PASSWORD')}</password></Login>")
+    cookie = None
+    for raw in (headers.get_all("Set-Cookie") or []) if headers is not None else []:
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw)
+        except http.cookies.CookieError:
+            continue
+        if _SOAP_COOKIE in jar:
+            cookie = jar[_SOAP_COOKIE].coded_value
+    if not cookie or any(c in cookie for c in "\r\n;"):
+        raise ValueError("로그인 응답에 세션 쿠키가 없습니다")
+    sess.cookie = cookie
+    return sess
+
+
+def soap_logout(sess: SoapSession, sc: dict) -> None:
+    """Logout. 실패해도 예외를 내지 않는다(세션은 서버 유휴 타임아웃으로도 만료된다)."""
+    try:
+        sess.call('<Logout xmlns="urn:vim25">' + _moref("_this", sc["sessionManager"])
+                  + "</Logout>")
+    except (OSError, http.client.HTTPException, ValueError, SoapFault):
+        pass
+    finally:
+        sess.cookie = None
+
+
+def _int_or_blank(value: str) -> Any:
+    return int(value) if re.fullmatch(r"-?\d{1,12}", value or "") else ""
+
+
+def _parse_retrieve_result(rv: ET.Element | None) -> tuple[list[tuple[str, dict]], str | None]:
+    """RetrieveResult를 ([(moref 값, {속성 경로: 값})], 다음 token)으로."""
+    if rv is None:   # RetrievePropertiesEx는 일치하는 객체가 없으면 null을 반환한다.
+        return [], None
+    out = []
+    for obj in rv.findall(_vim("objects")):
+        ref = obj.find(_vim("obj"))
+        if ref is None or ref.get("type") != "VirtualMachine" or not ref.text:
+            continue
+        props = {}
+        for prop in obj.findall(_vim("propSet")):
+            props[_text(prop, "name")] = _text(prop, "val")
+        out.append((ref.text, props))
+    token = _text(rv, "token") or None
+    return out, token
+
+
+def _vm_property_filter(view: tuple[str, str]) -> str:
+    paths = "".join(f"<pathSet>{escape(p)}</pathSet>" for p in _VM_PROPS)
+    return ("<specSet>"
+            f"<propSet><type>VirtualMachine</type><all>false</all>{paths}</propSet>"
+            "<objectSet>" + _moref("obj", view) + "<skip>true</skip>"
+            '<selectSet xsi:type="TraversalSpec"><name>traverseView</name>'
+            "<type>ContainerView</type><path>view</path><skip>false</skip></selectSet>"
+            "</objectSet></specSet>")
+
+
+def soap_collect_vms(sess: SoapSession, sc: dict, details: bool,
+                     tools: bool = False) -> list[dict]:
+    """ContainerView + RetrievePropertiesEx로 전체 VM을 모아 REST 백엔드와 같은 레코드로 반환한다.
+
+    SOAP은 필요한 속성을 한 번에 받으므로 ``details``, ``tools``는 어느 칸을 채울지만 정한다.
+    """
+    pc = sc["propertyCollector"]
+    resp, _ = sess.call('<CreateContainerView xmlns="urn:vim25">'
+                        + _moref("_this", sc["viewManager"])
+                        + _moref("container", sc["rootFolder"])
+                        + "<type>VirtualMachine</type><recursive>true</recursive>"
+                        "</CreateContainerView>")
+    view = _ref(resp.find(_vim("returnval")))
+    try:
+        resp, _ = sess.call('<RetrievePropertiesEx xmlns="urn:vim25">' + _moref("_this", pc)
+                            + _vm_property_filter(view)
+                            + f"<options><maxObjects>{_SOAP_PAGE_SIZE}</maxObjects></options>"
+                            "</RetrievePropertiesEx>")
+        found, token = _parse_retrieve_result(resp.find(_vim("returnval")))
+        pages = 1
+        while token:
+            if pages >= _SOAP_MAX_PAGES:
+                raise ValueError("RetrievePropertiesEx 페이지가 끝나지 않습니다")
+            resp, _ = sess.call('<ContinueRetrievePropertiesEx xmlns="urn:vim25">'
+                                + _moref("_this", pc) + f"<token>{_xml_text(token, 'token')}</token>"
+                                "</ContinueRetrievePropertiesEx>")
+            more, token = _parse_retrieve_result(resp.find(_vim("returnval")))
+            found += more
+            pages += 1
+    finally:
+        try:
+            sess.call('<DestroyView xmlns="urn:vim25">' + _moref("_this", view) + "</DestroyView>")
+        except (OSError, http.client.HTTPException, ValueError, SoapFault):
+            pass   # 뷰는 세션이 끝나면 함께 사라진다.
+
+    records = []
+    for moref, p in found:
+        raw_power = p.get("runtime.powerState", "")
+        power_state = _POWER_MAP.get(raw_power, raw_power)
+        rec = {
+            "vm_id": moref,
+            "name": p.get("name", ""),
+            "power_state": power_state,
+            "cpu": _int_or_blank(p.get("config.hardware.numCPU", "")),
+            "memory_mib": _int_or_blank(p.get("config.hardware.memoryMB", "")),
+            "ip_address": "",
+            "guest_hostname": "",
+            "health": assess_health(power_state),
+            "tools_run_state": "",
+            "tools_version_status": "",
+            "tools_health": "",
+        }
+        if tools:
+            if power_state == "POWERED_ON":
+                run = p.get("guest.toolsRunningStatus", "")
+                ver = p.get("guest.toolsVersionStatus2", "")
+                rec["tools_run_state"] = _TOOLS_RUN_MAP.get(run, run)
+                rec["tools_version_status"] = _TOOLS_VERSION_MAP.get(ver, ver)
+            rec["tools_health"] = assess_tools(
+                power_state, rec["tools_run_state"], rec["tools_version_status"])
+        if details:
+            rec["ip_address"] = p.get("guest.ipAddress", "")
+            rec["guest_hostname"] = p.get("guest.hostName", "")
+        records.append(rec)
+    return records
+
+
 def summarize(records: list[dict], key: str = "health") -> str:
     """``key`` 값별 개수 요약 문자열 (예: running=12  stopped=3). 빈 값은 세지 않는다."""
     counts: dict[str, int] = {}
@@ -387,8 +991,56 @@ def write_csv(records: list[dict], path: str) -> None:
         writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in records)
 
 
-def load_config(path: str = ".env",
-                file_only: bool = False) -> tuple[str, str, str, bool, str | None]:
+class Config(NamedTuple):
+    """접속 설정 한 벌. 앞 다섯 칸은 예전 튜플과 같은 순서다."""
+    host: str
+    user: str
+    password: str
+    insecure: bool
+    cafile: str | None
+    api: str = "auto"
+    cert_sha256: str | None = None
+
+    def __repr__(self) -> str:
+        # NamedTuple 기본 repr은 비밀번호를 그대로 보여준다(예외, 디버그 출력으로 샐 수 있다).
+        return (f"Config(host={self.host!r}, user={self.user!r}, password='***', "
+                f"insecure={self.insecure!r}, cafile={self.cafile!r}, api={self.api!r}, "
+                f"cert_sha256={self.cert_sha256!r})")
+
+
+_API_CHOICES = ("auto", "rest", "soap")
+
+
+def _config_getter(path: str, file_only: bool) -> Any:
+    """설정 값을 꺼낼 함수를 반환한다. file_only면 그 파일만, 아니면 .env + 환경변수."""
+    if file_only:
+        if not os.path.isfile(path):
+            sys.exit(f"설정 파일이 없습니다: {path}")
+        return read_env(path).get
+    load_env(path)
+    return os.getenv
+
+
+def _check_host(host: str | None, path: str) -> str:
+    if not host:
+        sys.exit(f"VCENTER_HOST를 {path}에 설정하세요.")
+    if not _HOST_RE.match(host):
+        sys.exit("VCENTER_HOST는 호스트명 또는 IP(선택 :포트)만 적습니다. "
+                 "https://, 경로, 계정@ 은 넣지 마세요.")
+    return host
+
+
+def _check_pin(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    pin = normalize_fingerprint(raw)
+    if pin is None:
+        sys.exit("VCENTER_CERT_SHA256은 SHA-256 지문(hex 64자, 콜론 허용)이어야 합니다. "
+                 "--show-cert로 확인할 수 있습니다.")
+    return pin
+
+
+def load_config(path: str = ".env", file_only: bool = False) -> Config:
     """.env에서 접속 정보를 로드한다 (누락 시 명확한 에러).
 
     Args:
@@ -397,20 +1049,14 @@ def load_config(path: str = ".env",
             환경변수를 섞으면 첫 파일 값이나 셸의 값이 다른 vCenter에 새어 들어간다.
 
     Returns:
-        ``(host, user, password, insecure, cafile)`` 튜플.
+        ``Config`` (앞 다섯 칸은 ``(host, user, password, insecure, cafile)``).
 
     Raises:
         SystemExit: VCENTER_HOST/VCENTER_USER/VCENTER_PASSWORD 중 하나라도
-            비어 있거나 VCENTER_HOST 형식이 잘못됐으면 안내 메시지와 함께 종료한다.
+            비어 있거나, VCENTER_HOST, VCENTER_API, VCENTER_CERT_SHA256 형식이 잘못됐으면
+            안내 메시지와 함께 종료한다.
     """
-    if file_only:
-        if not os.path.isfile(path):
-            sys.exit(f"설정 파일이 없습니다: {path}")
-        values = read_env(path)
-        get = values.get
-    else:
-        load_env(path)
-        get = os.getenv
+    get = _config_getter(path, file_only)
     host = get("VCENTER_HOST")
     user = get("VCENTER_USER")
     password = get("VCENTER_PASSWORD")
@@ -418,19 +1064,22 @@ def load_config(path: str = ".env",
     if not (host and user and password):
         sys.exit(f"VCENTER_HOST / VCENTER_USER / VCENTER_PASSWORD를 {path}에 설정하세요. "
                  "(.env.example을 복사해 만든 뒤 값을 채우면 됩니다.)")
-    if not _HOST_RE.match(host):
-        sys.exit("VCENTER_HOST는 호스트명 또는 IP(선택 :포트)만 적습니다. "
-                 "https://, 경로, 계정@ 은 넣지 마세요.")
+    _check_host(host, path)
     # 기본은 검증한다. 끄려면 VCENTER_INSECURE=true 를 명시해야 한다.
     insecure = (get("VCENTER_INSECURE") or "false").strip().lower() in ("1", "true", "yes")
+    pin = _check_pin(get("VCENTER_CERT_SHA256"))
     cafile = get("VCENTER_CA_FILE") or None
-    if cafile and not os.path.isfile(cafile):
+    if cafile and not pin and not os.path.isfile(cafile):
         sys.exit(f"VCENTER_CA_FILE 파일이 없습니다: {cafile}")
-    return host, user, password, insecure, cafile
+    api = (get("VCENTER_API") or "auto").strip().lower()
+    if api not in _API_CHOICES:
+        sys.exit("VCENTER_API는 auto, rest, soap 중 하나입니다.")
+    return Config(host, user, password, insecure, cafile, api, pin)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="vCenter VM 인벤토리 수집 (읽기 전용, 의존성 0)")
+    parser = argparse.ArgumentParser(
+        description="vCenter, ESXi VM 인벤토리 수집 (읽기 전용, 의존성 0)")
     parser.add_argument("--details", action="store_true",
                         help="게스트 IP/호스트명까지 조회 (VMware Tools 필요, 느림)")
     parser.add_argument("--tools", action="store_true",
@@ -439,16 +1088,24 @@ def main() -> None:
     parser.add_argument("--env", metavar="PATH", action="append",
                         help="접속 정보 파일. vCenter가 여러 대면 대마다 파일을 만들어 여러 번 준다 "
                              "(예: --env vc1.env --env vc2.env). 없으면 .env 하나")
+    parser.add_argument("--show-cert", nargs="?", const="", metavar="HOST",
+                        help="서버 인증서(주체, 발급자, SAN, 만료, SHA-256 지문)만 출력하고 종료한다. "
+                             "로그인하지 않는다. HOST를 생략하면 --env 파일의 VCENTER_HOST")
     args = parser.parse_args()
 
     env_files = args.env or [".env"]
     multi = len(env_files) > 1
+    if args.show_cert is not None:
+        _show_certs(args.show_cert, env_files, multi)
+        return
+
     records: list[dict] = []
     failed: list[str] = []
     for path in env_files:
         try:
-            host, user, password, insecure, cafile = load_config(path, file_only=multi)
-            got = _collect_one(host, user, password, insecure, cafile, args)
+            cfg = Config(*load_config(path, file_only=multi))
+            got = _collect_one(cfg.host, cfg.user, cfg.password, cfg.insecure, cfg.cafile, args,
+                               api=cfg.api, pin=cfg.cert_sha256)
         except SystemExit as e:
             if not multi:
                 raise
@@ -456,7 +1113,7 @@ def main() -> None:
             failed.append(f"{path}: {e.code}")
             print(f"[실패] {path}: {e.code}", file=sys.stderr)
             continue
-        records += [{"vcenter": host, **r} for r in got]
+        records += [{"vcenter": cfg.host, **r} for r in got]
 
     if multi:
         print_table(records, by_vcenter=True)
@@ -472,21 +1129,99 @@ def main() -> None:
         sys.exit(f"vCenter {len(env_files)}대 중 {len(failed)}대 실패: " + " / ".join(failed))
 
 
-def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: str | None,
-                 args: argparse.Namespace) -> list[dict]:
-    """vCenter 한 대에 로그인해 VM 목록을 모으고 세션을 닫는다. 실패하면 SystemExit."""
-    if insecure:
-        print("경고: VCENTER_INSECURE=true 이므로 TLS 인증서 검증을 끕니다. 중간자가 계정과 세션 "
-              "토큰을 가로챌 수 있습니다. 자체 서명 인증서라면 VCENTER_CA_FILE을 쓰세요.",
-              file=sys.stderr)
-    ctx = _ssl_context(insecure, cafile)
-    print(f"vCenter 접속 중: {host} ...", file=sys.stderr)
+def _show_certs(host_arg: str, env_files: list[str], multi: bool) -> None:
+    """--show-cert. 계정, 비밀번호는 읽지도 요구하지도 않는다."""
+    if host_arg:
+        targets = [(_check_host(host_arg, "--show-cert"), None)]
+    else:
+        targets = []
+        for path in env_files:
+            get = _config_getter(path, multi)
+            targets.append((_check_host(get("VCENTER_HOST"), path),
+                            _check_pin(get("VCENTER_CERT_SHA256"))))
+    for i, (host, pin) in enumerate(targets):
+        if i:
+            print()
+        try:
+            print(show_cert(host, pin))
+        except (OSError, ValueError) as e:
+            sys.exit(f"인증서를 가져오지 못했습니다 ({host}): {type(e).__name__}: {e}")
+
+
+def _resolve_backend(host: str, ctx: ssl.SSLContext, api: str) -> tuple[str, dict | None]:
+    """("rest" | "soap", ServiceContent 또는 None)을 정한다.
+
+    auto면 인증 없는 RetrieveServiceContent의 about.apiType을 본다. HostAgent(단독 ESXi)면
+    SOAP, VirtualCenter면 REST. /sdk가 막혀 있거나 SOAP이 아닌 응답이면 REST로 넘어간다.
+    접속, TLS, 인증서 지문 오류는 넘어가지 않고 그대로 실패한다.
+    """
+    if api == "rest":
+        return "rest", None
+    try:
+        sc = retrieve_service_content(host, ctx)
+    except (error.HTTPError, ValueError, SoapFault) as e:
+        if api == "soap":
+            raise
+        print(f"API 자동 감지 실패({type(e).__name__}), REST로 진행합니다.", file=sys.stderr)
+        return "rest", None
+    api_type = sc.get("apiType", "")
+    shown = re.sub(r"[^\x20-\x7e]", "?", f"{api_type} ({sc.get('fullName', '')})")[:120]
+    if api == "soap" or api_type == "HostAgent":
+        print(f"API: {shown} -> SOAP(vim25)", file=sys.stderr)
+        return "soap", sc
+    print(f"API: {shown} -> REST", file=sys.stderr)
+    return "rest", None
+
+
+def _collect_rest(host: str, user: str, password: str, ctx: ssl.SSLContext,
+                  args: argparse.Namespace) -> list[dict]:
     token = None
     try:
         token = login(host, user, password, ctx)
-        records = collect_vms(host, token, ctx, args.details, args.tools)
+        return collect_vms(host, token, ctx, args.details, args.tools)
+    finally:
+        if token:
+            logout(host, token, ctx)
+
+
+def _collect_soap(host: str, user: str, password: str, ctx: ssl.SSLContext, sc: dict,
+                  args: argparse.Namespace) -> list[dict]:
+    sess = None
+    try:
+        sess = soap_login(host, user, password, ctx, sc)
+        return soap_collect_vms(sess, sc, args.details, args.tools)
+    finally:
+        if sess is not None:
+            soap_logout(sess, sc)
+
+
+def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: str | None,
+                 args: argparse.Namespace, api: str = "auto",
+                 pin: str | None = None) -> list[dict]:
+    """vCenter 또는 ESXi 한 대에 로그인해 VM 목록을 모으고 세션을 닫는다. 실패하면 SystemExit."""
+    if pin:
+        if insecure or cafile:
+            print("안내: VCENTER_CERT_SHA256이 있으므로 VCENTER_INSECURE, VCENTER_CA_FILE 대신 "
+                  "인증서 지문으로 검증합니다.", file=sys.stderr)
+    elif insecure:
+        print("경고: VCENTER_INSECURE=true 이므로 TLS 인증서 검증을 끕니다. 중간자가 계정과 세션 "
+              "토큰을 가로챌 수 있습니다. VCENTER_CA_FILE이나 VCENTER_CERT_SHA256을 쓰세요.",
+              file=sys.stderr)
+    print(f"접속 중: {host} ...", file=sys.stderr)
+    try:
+        ctx = _ssl_context(insecure, cafile, pin)
+        backend, sc = _resolve_backend(host, ctx, api)
+        if backend == "soap" and sc is not None:
+            records = _collect_soap(host, user, password, ctx, sc, args)
+        else:
+            records = _collect_rest(host, user, password, ctx, args)
+    except SoapFault as e:
+        if e.fault_type == "InvalidLogin":
+            sys.exit("인증 실패: 계정과 비밀번호를 확인하세요 (SOAP InvalidLogin)")
+        sys.exit(f"SOAP 오류 {_printable(e.fault_type, 80)}: {_printable(e.message)}")
     except error.HTTPError as e:
-        hint = "인증 실패 — 계정/비번 확인" if e.code == 401 else "URL/권한/스키마(/api vs /rest) 확인"
+        hint = ("인증 실패: 계정과 비밀번호 확인" if e.code == 401
+                else "URL/권한/스키마(/api vs /rest) 확인. 단독 ESXi면 VCENTER_API=soap")
         sys.exit(f"API 오류 {e.code}: {e.reason} ({hint})")
     except error.URLError as e:
         sys.exit(f"접속 실패: {e.reason} (VCENTER_HOST/네트워크/인증서 확인)")
@@ -494,12 +1229,9 @@ def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: st
         # 응답 읽기 중 타임아웃, 연결 끊김 등은 URLError로 감싸지지 않고 그대로 올라온다.
         sys.exit(f"통신 오류: {type(e).__name__}: {e} (네트워크/타임아웃 확인)")
     except ValueError as e:
-        # JSONDecodeError, UnicodeDecodeError, 응답 형태 불일치 모두 ValueError 하위다.
-        sys.exit(f"응답을 해석하지 못했습니다: {e}. vCenter가 아닌 "
+        # JSONDecodeError, UnicodeDecodeError, XML 파싱 실패, 응답 형태 불일치 모두 ValueError 하위다.
+        sys.exit(f"응답을 해석하지 못했습니다: {e}. vCenter, ESXi가 아닌 "
                  "프록시/로그인 페이지 응답일 수 있습니다 (VCENTER_HOST 확인).")
-    finally:
-        if token:
-            logout(host, token, ctx)
     return records
 
 

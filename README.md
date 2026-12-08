@@ -5,8 +5,9 @@
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-Read a VMware vSphere inventory, health-check every VM, and keep an external
-roster (Google Sheets) in sync, so you stop maintaining the list by hand.
+Read a VMware vSphere inventory (vCenter or a standalone ESXi host), health-check
+every VM, and keep an external roster (Google Sheets) in sync, so you stop
+maintaining the list by hand.
 
 > **Status:** early WIP. Stage 1 (read-only inventory) and Stage 2 (VMware Tools health) are in place; Sheets sync is next.
 
@@ -18,15 +19,18 @@ result into your roster, so the list maintains itself.
 
 ## Stage 1: read-only inventory
 
-**No dependencies.** Standard library only. It calls the vCenter REST API over
-`urllib`, so there is nothing to `pip install`.
+**No dependencies.** Standard library only. It calls the vCenter REST API, or the
+vSphere Web Services (vim25 SOAP) API on a standalone ESXi host, over `urllib`, so
+there is nothing to `pip install`.
 
 ```bash
-cp .env.example .env          # then fill in your vCenter details
+cp .env.example .env          # then fill in your vCenter or ESXi details
 python vcenter_inventory.py             # VM list + power state
 python vcenter_inventory.py --details   # also resolve guest IP/hostname (needs VMware Tools)
 python vcenter_inventory.py --tools     # also check VMware Tools on powered-on VMs
 python vcenter_inventory.py --csv out.csv
+python vcenter_inventory.py --env vc1.env --env esxi1.env   # several targets in one table
+python vcenter_inventory.py --show-cert                     # print the server certificate, no login
 ```
 
 ### Example output
@@ -64,6 +68,100 @@ A failed Tools request marks only that VM `UNKNOWN`; the run continues.
 
 > Uses the vSphere 7.0 U2+ `/api` REST paths. Older vCenter uses `/rest/com/vmware/...`.
 
+## Standalone ESXi (vim25 SOAP)
+
+A standalone ESXi host has no vSphere Automation REST API (`/api/vcenter/vm`). With
+`VCENTER_API=auto` (the default) vmpulse first sends an unauthenticated
+`RetrieveServiceContent` to `https://<host>/sdk` and reads `about.apiType`:
+
+| `apiType` | Backend |
+|---|---|
+| `HostAgent` (ESXi) | vim25 SOAP |
+| `VirtualCenter` | REST (`/api`) |
+| `/sdk` answers with an HTTP error or something that is not SOAP | REST |
+
+TLS, network and certificate pin errors are not treated as "not SOAP"; they stop
+the run. Set `VCENTER_API=rest` or `soap` to skip the detection.
+
+The SOAP flow is `SessionManager.Login`, `ViewManager.CreateContainerView`
+(root folder, `VirtualMachine`, recursive), `PropertyCollector.RetrievePropertiesEx`
+plus `ContinueRetrievePropertiesEx` while a `token` comes back, then `DestroyView`
+and `Logout`. One property request returns every column, so `--details` and
+`--tools` only decide which columns are filled. Records have the same columns and
+verdicts as the REST backend; vim25 values are mapped first:
+
+| vim25 property | Value | Column value |
+|---|---|---|
+| `runtime.powerState` | `poweredOn` / `poweredOff` / `suspended` | `POWERED_ON` / `POWERED_OFF` / `SUSPENDED` |
+| `guest.toolsRunningStatus` | `guestToolsRunning` / `guestToolsNotRunning` / `guestToolsExecutingScripts` | `RUNNING` / `NOT_RUNNING` / `EXECUTING_SCRIPTS` |
+| `guest.toolsVersionStatus2` | `guestToolsCurrent` | `CURRENT` (`OK`) |
+| | `guestToolsUnmanaged` | `UNMANAGED` (`OK`) |
+| | `guestToolsSupportedNew` | `SUPPORTED_NEW` (`OK`) |
+| | `guestToolsSupportedOld`, `guestToolsNeedUpgrade` | `SUPPORTED_OLD` (`TOOLS_OUTDATED`) |
+| | `guestToolsNotInstalled` | `NOT_INSTALLED` (`TOOLS_NOT_INSTALLED`) |
+| | `guestToolsTooOld` | `TOO_OLD_UNSUPPORTED` (`TOOLS_UNSUPPORTED`) |
+| | `guestToolsTooNew` | `TOO_NEW` (`TOOLS_UNSUPPORTED`) |
+| | `guestToolsBlacklisted` | `BLACKLISTED` (`TOOLS_UNSUPPORTED`) |
+
+`vm_id` is the managed object reference value. Values not in the table are kept as
+they are and give `unknown` / `UNKNOWN`. `config.hardware.numCPU` and
+`config.hardware.memoryMB` fill `cpu` and `memory_mib`; `guest.ipAddress` and
+`guest.hostName` fill the guest columns.
+
+> **Verification status:** the ESXi mode was checked only against mocked SOAP
+> responses (shaped after the vSphere Web Services API reference) plus the real,
+> unauthenticated `RetrieveServiceContent` call on an ESXi 7.0.3 host. A real login
+> and property query against ESXi has not been run yet.
+
+## Certificate pinning
+
+ESXi hosts managed by vCenter usually carry a certificate issued by the vCenter
+VMCA, and the VMCA root cannot be downloaded from the host, so `VCENTER_CA_FILE`
+is not an option. Pin the leaf certificate instead:
+
+```bash
+python vcenter_inventory.py --show-cert 192.0.2.10   # or: --show-cert (reads VCENTER_HOST)
+```
+
+```text
+host        192.0.2.10
+subject     CN=192.0.2.10, ...
+issuer      CN=CA, DC=vsphere, DC=local, ...
+SAN         IP Address:192.0.2.10
+notBefore   ...
+notAfter    ...  (남은 N일)
+SHA-256     3F:A2:...:9C
+
+(Korean hint: compare this fingerprint through another channel before using it)
+VCENTER_CERT_SHA256=3F:A2:...:9C
+```
+
+`--show-cert` only does a TLS handshake. It sends no HTTP request, does not log in
+and does not need credentials. Compare the fingerprint through a separate channel
+(for example `openssl x509 -in /etc/vmware/ssl/rui.crt -noout -fingerprint -sha256`
+in the ESXi Shell) before you copy it into `.env`.
+
+With `VCENTER_CERT_SHA256` set, every connection (detection, login, queries,
+logout; REST and SOAP) completes the TLS handshake, compares the SHA-256 of the
+presented leaf certificate with the pin, and closes the socket before any HTTP
+request byte is sent to the server if they differ (an HTTPS proxy, if configured,
+has already received its `CONNECT` line). The error shows the observed fingerprint. The pin
+replaces chain and hostname checks, and takes precedence over `VCENTER_CA_FILE`
+(not read when a pin is set) and `VCENTER_INSECURE`. Update it when the host certificate is renewed.
+
+## Several vCenter or ESXi hosts
+
+Give one settings file per target with `--env`, repeated:
+
+```bash
+python vcenter_inventory.py --env vc1.env --env esxi1.env --tools --csv all.csv
+```
+
+With more than one `--env`, each file is read on its own (shell environment
+variables are not mixed in), a `vcenter` column is added and a per-host count line
+is printed. A target that fails is reported and skipped; the others still run, and
+the exit code is 1.
+
 ## Configuration
 
 All environment-specific values live in `.env` (git-ignored). Nothing about any
@@ -71,17 +169,21 @@ particular environment is hard-coded; see `.env.example`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `VCENTER_HOST` | required | Hostname or IP, optional `:port`. No scheme, path or `user@` |
-| `VCENTER_USER`, `VCENTER_PASSWORD` | required | A read-only vCenter account is enough. Surrounding quotes are stripped |
+| `VCENTER_HOST` | required | vCenter or ESXi hostname or IP, optional `:port`. No scheme, path or `user@` |
+| `VCENTER_USER`, `VCENTER_PASSWORD` | required | A read-only account is enough. Surrounding quotes are stripped |
+| `VCENTER_API` | `auto` | `auto` detects through `/sdk` `about.apiType`; `rest` (vCenter) or `soap` (ESXi) forces a backend |
 | `VCENTER_CA_FILE` | unset | PEM CA bundle to verify a private or self-signed vCenter certificate |
-| `VCENTER_INSECURE` | `false` | `true` disables TLS verification (prints a warning). Prefer `VCENTER_CA_FILE` |
+| `VCENTER_CERT_SHA256` | unset | SHA-256 fingerprint of the server leaf certificate (hex, colons optional, any case). Replaces chain and hostname checks |
+| `VCENTER_INSECURE` | `false` | `true` disables TLS verification (prints a warning). Prefer `VCENTER_CA_FILE` or `VCENTER_CERT_SHA256` |
 
 ### Security behavior
 
-- TLS certificate and hostname verification are on by default. Turning them off needs an explicit `VCENTER_INSECURE=true`.
-- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed.
-- Redirects are refused, because `urllib` would resend the `Authorization` and session headers to the new location.
-- Every request has a 30 second timeout. The API session is deleted on exit, on success and on failure.
+- TLS certificate and hostname verification are on by default. They are replaced only by an explicit `VCENTER_CERT_SHA256` pin (checked before any HTTP request byte is sent to the server; with an HTTPS proxy, the proxy `CONNECT` line goes out first) or turned off by an explicit `VCENTER_INSECURE=true`.
+- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. The SOAP session cookie is kept in memory only and is never printed.
+- SOAP request XML escapes the user name, password and every server-provided value; characters XML 1.0 cannot carry are refused before sending. SOAP responses are parsed with DOCTYPE and entity declarations rejected, are capped at 16 MiB, and must carry the response element of the call that was made.
+- Server-provided text shown on the terminal (fault messages, certificate fields) has control characters replaced.
+- Redirects are refused, because `urllib` would resend the `Authorization`, session and cookie headers to the new location.
+- Every request has a 30 second timeout. Once a session exists, the tool tries to delete it on exit, on success and on failure (SOAP: `DestroyView` for the container view, then `Logout`). These cleanup calls are best effort: a failure is ignored, and the server also expires idle sessions.
 - VM IDs from the server are percent-encoded as a single path segment; `.`, `..` and IDs that cannot be encoded are skipped for that VM only.
 - CSV cells that start with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` so a VM name or guest hostname cannot run as a spreadsheet formula.
 
@@ -89,6 +191,7 @@ particular environment is hard-coded; see `.env.example`.
 
 - [x] Stage 1: read-only vCenter inventory + power-state health
 - [x] Stage 2: VMware Tools health (run state + version status)
+- [x] Standalone ESXi through vim25 SOAP, certificate pinning, several targets per run
 - [ ] Stage 3: Google Sheets upsert (manual columns preserved, missing VMs flagged not deleted)
 - [ ] Stage 4: scheduled run (Task Scheduler / cron)
 

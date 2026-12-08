@@ -4,14 +4,22 @@ assess_health / summarize 등 vCenter 접속 없이 검증 가능한 함수만 �
 
     python -m unittest test_inventory -v
 """
+import argparse
 import csv
+import hashlib
+import http.client
 import io
 import json
 import os
+import re
+import shutil
 import ssl
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
+from typing import Any
 from urllib import error, request
 
 import vcenter_inventory as vi
@@ -448,7 +456,8 @@ class TestToolsCollection(_OpenerCase):
         self.assertEqual(rows[3][-3:], ["", "", "N/A"])
 
     def test_main_tools_flag_reaches_collect_and_prints_summary(self) -> None:
-        self._patch({"/api/session": json.dumps("tok").encode(),
+        self._patch({"/sdk": _sc_body("VirtualCenter"),
+                     "/api/session": json.dumps("tok").encode(),
                      "/api/vcenter/vm": self._LIST,
                      "/tools": _tools_body("RUNNING", "CURRENT")})
         cfg = ("vcenter.example.com", "u", "p", False, None)
@@ -471,6 +480,7 @@ class TestMainSession(unittest.TestCase):
     def _run(self, collect_side_effect) -> mock.MagicMock:
         cfg = ("vcenter.example.com", "u", "p", False, None)
         with mock.patch.object(vi, "load_config", return_value=cfg), \
+             mock.patch.object(vi, "retrieve_service_content", return_value=_VC_SC), \
              mock.patch.object(vi, "login", return_value="tok"), \
              mock.patch.object(vi, "collect_vms", side_effect=collect_side_effect), \
              mock.patch.object(vi, "logout") as lo, \
@@ -493,12 +503,765 @@ class TestMainSession(unittest.TestCase):
     def test_transport_error_exits_with_message(self) -> None:
         cfg = ("vcenter.example.com", "u", "p", False, None)
         with mock.patch.object(vi, "load_config", return_value=cfg), \
+             mock.patch.object(vi, "retrieve_service_content", return_value=_VC_SC), \
              mock.patch.object(vi, "login", side_effect=TimeoutError("t")), \
              mock.patch("sys.argv", ["vcenter_inventory.py"]), \
              mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(SystemExit) as cm:
                 vi.main()
         self.assertIn("TimeoutError", str(cm.exception.code))
+
+
+# ---------------------------------------------------------------------------
+# ESXi / vim25 SOAP 백엔드
+#
+# 응답 모양은 vSphere Web Services API 7.0 레퍼런스(WSDL 순서)와, 실제 ESXi 7.0.3에 인증 없이
+# 보낸 RetrieveServiceContent, 세션 없는 DestroyView 의 Fault 응답 형태를 따른다.
+# Login 성공, RetrievePropertiesEx 응답은 문서 기준 모의 응답이다(실기 로그인은 하지 않았다).
+# ---------------------------------------------------------------------------
+_SOAP_HEAD = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<soapenv:Envelope xmlns:soapenc="http://schemas.xmlsoap.org/soap/encoding/"\n'
+              ' xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"\n'
+              ' xmlns:xsd="http://www.w3.org/2001/XMLSchema"\n'
+              ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n<soapenv:Body>\n')
+_SOAP_TAIL = "\n</soapenv:Body>\n</soapenv:Envelope>"
+
+
+def _soap(inner: str) -> bytes:
+    return (_SOAP_HEAD + inner + _SOAP_TAIL).encode()
+
+
+def _sc_body(api_type: str = "HostAgent") -> bytes:
+    if api_type == "HostAgent":
+        full, line = "VMware ESXi 7.0.3 build-20842708", "embeddedEsx"
+    else:
+        full, line = "VMware vCenter Server 7.0.3 build-20990077", "vpx"
+    return _soap(
+        '<RetrieveServiceContentResponse xmlns="urn:vim25"><returnval>'
+        '<rootFolder type="Folder">ha-folder-root</rootFolder>'
+        '<propertyCollector type="PropertyCollector">ha-property-collector</propertyCollector>'
+        '<viewManager type="ViewManager">ViewManager</viewManager>'
+        f'<about><name>x</name><fullName>{full}</fullName><vendor>VMware, Inc.</vendor>'
+        f'<version>7.0.3</version><build>1</build><productLineId>{line}</productLineId>'
+        f'<apiType>{api_type}</apiType><apiVersion>7.0.3.0</apiVersion></about>'
+        '<sessionManager type="SessionManager">ha-sessionmgr</sessionManager>'
+        '</returnval></RetrieveServiceContentResponse>')
+
+
+_VC_SC = {"apiType": "VirtualCenter", "apiVersion": "7.0.3.0", "fullName": "vc",
+          "rootFolder": None, "propertyCollector": None, "viewManager": None,
+          "sessionManager": None}
+
+
+def _fault(fault_type: str, message: str) -> bytes:
+    return _soap(f'<soapenv:Fault><faultcode>ServerFaultCode</faultcode>'
+                 f'<faultstring>{message}</faultstring><detail>'
+                 f'<{fault_type}Fault xmlns="urn:vim25" xsi:type="{fault_type}"></{fault_type}Fault>'
+                 '</detail></soapenv:Fault>')
+
+
+def _vm_obj(moref: str, **props: str) -> str:
+    names = {"name": "name", "power": "runtime.powerState", "cpu": "config.hardware.numCPU",
+             "mem": "config.hardware.memoryMB", "ip": "guest.ipAddress", "host": "guest.hostName",
+             "run": "guest.toolsRunningStatus", "ver": "guest.toolsVersionStatus2"}
+    sets = "".join(f'<propSet><name>{names[k]}</name><val xsi:type="xsd:string">{v}</val></propSet>'
+                   for k, v in props.items())
+    return f'<objects><obj type="VirtualMachine">{moref}</obj>{sets}</objects>'
+
+
+def _rp_body(objs: str, token: str | None = None, op: str = "RetrievePropertiesEx",
+             token_first: bool = True) -> bytes:
+    tok = f"<token>{token}</token>" if token else ""
+    inner = tok + objs if token_first else objs + tok
+    return _soap(f'<{op}Response xmlns="urn:vim25"><returnval>{inner}</returnval></{op}Response>')
+
+
+def _empty(op: str) -> bytes:
+    return _soap(f'<{op}Response xmlns="urn:vim25"></{op}Response>')
+
+
+_LOGIN_OK = _soap('<LoginResponse xmlns="urn:vim25"><returnval><key>k</key>'
+                  '<userName>root</userName></returnval></LoginResponse>')
+_VIEW_OK = _soap('<CreateContainerViewResponse xmlns="urn:vim25"><returnval type="ContainerView">'
+                 'session[52a1]52b2</returnval></CreateContainerViewResponse>')
+_COOKIE = '"5232c0ffee-session"'
+
+
+class _SoapResp(io.BytesIO):
+    def __init__(self, data: bytes, headers: http.client.HTTPMessage) -> None:
+        super().__init__(data)
+        self.headers = headers
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+class _SoapOpener:
+    """SOAP 요청을 Body 첫 요소 이름으로 나눠 응답한다. 값이 list면 순서대로 꺼낸다."""
+
+    def __init__(self, routes: dict) -> None:
+        self.routes = routes
+        self.calls: list = []
+
+    def open(self, req, timeout=None):
+        body = req.data.decode()
+        op = re.search(r"<soapenv:Body><(\w+)", body).group(1)
+        self.calls.append({"op": op, "body": body, "cookie": req.get_header("Cookie"),
+                           "action": req.get_header("Soapaction"), "url": req.full_url,
+                           "timeout": timeout, "method": req.get_method()})
+        val = self.routes[op]
+        if isinstance(val, list):
+            val = val.pop(0)
+        if isinstance(val, BaseException):
+            raise val
+        if isinstance(val, tuple) and val[0] == "fault":
+            raise error.HTTPError(req.full_url, 500, "Internal Server Error",
+                                  http.client.HTTPMessage(), io.BytesIO(val[1]))
+        headers = http.client.HTTPMessage()
+        if op == "Login":
+            headers["Set-Cookie"] = f"vmware_soap_session={_COOKIE}; Path=/; HttpOnly; Secure;"
+        return _SoapResp(val, headers)
+
+    def ops(self) -> list:
+        return [c["op"] for c in self.calls]
+
+
+def _esxi_routes(**over) -> dict:
+    routes = {
+        "RetrieveServiceContent": _sc_body("HostAgent"),
+        "Login": _LOGIN_OK,
+        "CreateContainerView": _VIEW_OK,
+        "RetrievePropertiesEx": _rp_body(
+            _vm_obj("1", name="web", power="poweredOn", cpu="2", mem="4096", ip="192.0.2.11",
+                    host="web.example.test", run="guestToolsRunning", ver="guestToolsCurrent")
+            + _vm_obj("2", name="=cmd()", power="poweredOn", cpu="4", mem="8192",
+                      run="guestToolsNotRunning", ver="guestToolsNotInstalled"),
+            token="1"),
+        "ContinueRetrievePropertiesEx": _rp_body(
+            _vm_obj("3", name="off", power="poweredOff", cpu="1", mem="1024",
+                    run="guestToolsNotRunning", ver="guestToolsCurrent"),
+            op="ContinueRetrievePropertiesEx"),
+        "DestroyView": _empty("DestroyView"),
+        "Logout": _empty("Logout"),
+    }
+    routes.update(over)
+    return routes
+
+
+class _SoapCase(unittest.TestCase):
+    ctx = ssl.create_default_context()
+
+    def _patch(self, routes: dict) -> _SoapOpener:
+        fake = _SoapOpener(routes)
+        p = mock.patch.object(vi.request, "build_opener", return_value=fake)
+        p.start()
+        self.addCleanup(p.stop)
+        return fake
+
+
+class TestSafeXml(unittest.TestCase):
+    def test_rejects_doctype_and_entities(self) -> None:
+        bombs = [
+            b'<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x "y">]><a>&x;</a>',
+            b'<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><a>&x;</a>',
+            b'<!DOCTYPE a SYSTEM "http://example.com/a.dtd"><a/>',
+            b'<?xml version="1.0"?><!DOCTYPE l [<!ENTITY a "aa"><!ENTITY b "&a;&a;">]><l>&b;</l>',
+        ]
+        for data in bombs:
+            with self.assertRaises(ValueError):
+                vi._parse_xml(data)
+
+    def test_rejects_oversized_and_malformed(self) -> None:
+        with mock.patch.object(vi, "MAX_SOAP_RESPONSE", 10):
+            with self.assertRaises(ValueError):
+                vi._parse_xml(b"<a>0123456789</a>")
+            with self.assertRaises(ValueError):
+                vi._read_capped(io.BytesIO(b"x" * 11))
+        for bad in (b"<a>", b"not xml", b"<a></b>"):
+            with self.assertRaises(ValueError):
+                vi._parse_xml(bad)
+
+    def test_namespaces_resolved(self) -> None:
+        root = vi._parse_xml(_sc_body())
+        self.assertEqual(root.tag, "{http://schemas.xmlsoap.org/soap/envelope/}Envelope")
+
+    def test_fault_parsed_with_type(self) -> None:
+        with self.assertRaises(vi.SoapFault) as cm:
+            vi._soap_body(_fault("InvalidLogin", "Cannot complete login due to an incorrect "
+                                                 "user name or password."))
+        self.assertEqual(cm.exception.fault_type, "InvalidLogin")
+        self.assertIn("incorrect user name", cm.exception.message)
+
+    def test_non_envelope_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            vi._soap_body(b"<html><body>login</body></html>")
+
+
+class TestServiceContentAndDetect(_SoapCase):
+    def test_service_content_parsed(self) -> None:
+        fake = self._patch({"RetrieveServiceContent": _sc_body("HostAgent")})
+        sc = vi.retrieve_service_content("esxi.example.test", self.ctx)
+        self.assertEqual(sc["apiType"], "HostAgent")
+        self.assertEqual(sc["apiVersion"], "7.0.3.0")
+        self.assertEqual(sc["sessionManager"], ("SessionManager", "ha-sessionmgr"))
+        self.assertEqual(sc["propertyCollector"], ("PropertyCollector", "ha-property-collector"))
+        call = fake.calls[0]
+        self.assertEqual((call["url"], call["method"], call["timeout"], call["cookie"]),
+                         ("https://esxi.example.test/sdk", "POST", vi.DEFAULT_TIMEOUT, None))
+
+    def _resolve(self, routes: dict, api: str = "auto") -> tuple:
+        fake = self._patch(routes)
+        with mock.patch("sys.stderr", io.StringIO()):
+            backend, sc = vi._resolve_backend("h.example.test", self.ctx, api)
+        return backend, sc, fake
+
+    def test_auto_hostagent_is_soap(self) -> None:
+        self.assertEqual(self._resolve({"RetrieveServiceContent": _sc_body("HostAgent")})[0], "soap")
+
+    def test_auto_virtualcenter_is_rest(self) -> None:
+        backend, sc, _ = self._resolve({"RetrieveServiceContent": _sc_body("VirtualCenter")})
+        self.assertEqual((backend, sc), ("rest", None))
+
+    def test_auto_falls_back_to_rest_when_sdk_unusable(self) -> None:
+        nf = error.HTTPError("https://h/sdk", 404, "nf", http.client.HTTPMessage(), None)
+        for val in (nf, b"<html>proxy</html>", b"{}"):
+            self.assertEqual(self._resolve({"RetrieveServiceContent": val})[0], "rest")
+
+    def test_auto_does_not_swallow_tls_or_network_errors(self) -> None:
+        pin_err = error.URLError(vi.CertPinMismatch("mismatch"))
+        with self.assertRaises(error.URLError):
+            self._resolve({"RetrieveServiceContent": pin_err})
+
+    def test_rest_override_sends_nothing(self) -> None:
+        backend, _, fake = self._resolve({}, api="rest")
+        self.assertEqual((backend, fake.calls), ("rest", []))
+
+    def test_soap_override(self) -> None:
+        self.assertEqual(self._resolve({"RetrieveServiceContent": _sc_body("VirtualCenter")},
+                                       api="soap")[0], "soap")
+
+
+class TestSoapSession(_SoapCase):
+    def _sc(self) -> dict:
+        self._patch({"RetrieveServiceContent": _sc_body()})
+        return vi.retrieve_service_content("esxi.example.test", self.ctx)
+
+    def test_login_escapes_credentials_and_keeps_cookie(self) -> None:
+        sc = self._sc()
+        fake = self._patch(_esxi_routes())
+        pw = 'p<&>"\'x]]>'
+        sess = vi.soap_login("esxi.example.test", "root&<", pw, self.ctx, sc)
+        login = fake.calls[0]
+        self.assertIn("<userName>root&amp;&lt;</userName>", login["body"])
+        self.assertNotIn(pw, login["body"])
+        # 서버가 받는 XML을 다시 풀면 원래 값이 나와야 한다.
+        root = vi._parse_xml(login["body"].encode())
+        self.assertEqual(root.find(".//{urn:vim25}password").text, pw)
+        self.assertEqual(login["action"], "urn:vim25/7.0.3.0")
+        self.assertIsNone(login["cookie"])
+        self.assertEqual(sess.cookie, _COOKIE)
+        self.assertNotIn("5232c0ffee", repr(sess))
+
+    def test_login_without_cookie_is_error(self) -> None:
+        sc = self._sc()
+
+        class NoCookie(_SoapOpener):
+            def open(self, req, timeout=None):
+                return _SoapResp(_LOGIN_OK, http.client.HTTPMessage())
+
+        p = mock.patch.object(vi.request, "build_opener", return_value=NoCookie({}))
+        p.start()
+        self.addCleanup(p.stop)
+        with self.assertRaises(ValueError):
+            vi.soap_login("esxi.example.test", "u", "p", self.ctx, sc)
+
+    def test_invalid_login_fault(self) -> None:
+        sc = self._sc()
+        self._patch(_esxi_routes(Login=("fault", _fault("InvalidLogin", "Cannot complete login."))))
+        with self.assertRaises(vi.SoapFault) as cm:
+            vi.soap_login("esxi.example.test", "u", "p", self.ctx, sc)
+        self.assertEqual(cm.exception.fault_type, "InvalidLogin")
+
+    def test_http_500_without_fault_keeps_http_error(self) -> None:
+        self._patch({"RetrieveServiceContent": ("fault", b"<html>oops</html>")})
+        with self.assertRaises(error.HTTPError):
+            vi.retrieve_service_content("esxi.example.test", self.ctx)
+
+    def test_collect_pages_maps_and_cleans_up(self) -> None:
+        sc = self._sc()
+        fake = self._patch(_esxi_routes())
+        sess = vi.soap_login("esxi.example.test", "u", "p", self.ctx, sc)
+        recs = vi.soap_collect_vms(sess, sc, details=True, tools=True)
+        vi.soap_logout(sess, sc)
+        self.assertEqual(fake.ops(), ["Login", "CreateContainerView", "RetrievePropertiesEx",
+                                      "ContinueRetrievePropertiesEx", "DestroyView", "Logout"])
+        # Login 이후 모든 요청에 세션 쿠키, Logout 뒤에는 메모리에서도 지운다.
+        self.assertTrue(all(c["cookie"] == f"vmware_soap_session={_COOKIE}"
+                            for c in fake.calls[1:]))
+        self.assertIsNone(sess.cookie)
+        body = {c["op"]: c["body"] for c in fake.calls}
+        self.assertIn("<token>1</token>", body["ContinueRetrievePropertiesEx"])
+        self.assertIn('<_this type="ContainerView">session[52a1]52b2</_this>', body["DestroyView"])
+        self.assertIn('<container type="Folder">ha-folder-root</container>',
+                      body["CreateContainerView"])
+        self.assertIn("<pathSet>guest.toolsVersionStatus2</pathSet>", body["RetrievePropertiesEx"])
+        self.assertEqual(list(recs[0].keys()), [
+            "vm_id", "name", "power_state", "cpu", "memory_mib", "ip_address", "guest_hostname",
+            "health", "tools_run_state", "tools_version_status", "tools_health"])
+        self.assertEqual(recs[0], {
+            "vm_id": "1", "name": "web", "power_state": "POWERED_ON", "cpu": 2,
+            "memory_mib": 4096, "ip_address": "192.0.2.11", "guest_hostname": "web.example.test",
+            "health": "running", "tools_run_state": "RUNNING", "tools_version_status": "CURRENT",
+            "tools_health": "OK"})
+        self.assertEqual([(r["vm_id"], r["health"], r["tools_health"]) for r in recs],
+                         [("1", "running", "OK"), ("2", "running", "TOOLS_NOT_INSTALLED"),
+                          ("3", "stopped", "N/A")])
+        self.assertEqual(recs[2]["tools_run_state"], "")   # 꺼진 VM은 tools 칸을 비운다(REST와 같다)
+
+    def test_property_filter_exact_sequence(self) -> None:
+        # WSDL 순서: PropertyFilterSpec(propSet, objectSet), PropertySpec(type, all, pathSet),
+        # ObjectSpec(obj, skip, selectSet), TraversalSpec(name, type, path, skip)
+        paths = "".join(f"<pathSet>{p}</pathSet>" for p in (
+            "name", "runtime.powerState", "config.hardware.numCPU", "config.hardware.memoryMB",
+            "guest.ipAddress", "guest.hostName", "guest.toolsRunningStatus",
+            "guest.toolsVersionStatus2"))
+        self.assertEqual(
+            vi._vm_property_filter(("ContainerView", "session[1]2")),
+            "<specSet><propSet><type>VirtualMachine</type><all>false</all>" + paths + "</propSet>"
+            '<objectSet><obj type="ContainerView">session[1]2</obj><skip>true</skip>'
+            '<selectSet xsi:type="TraversalSpec"><name>traverseView</name><type>ContainerView</type>'
+            "<path>view</path><skip>false</skip></selectSet></objectSet></specSet>")
+
+    def test_token_after_objects_also_parsed(self) -> None:
+        root = vi._soap_body(_rp_body(_vm_obj("7", name="a"), token="t9", token_first=False))
+        found, token = vi._parse_retrieve_result(root.find("{urn:vim25}returnval"))
+        self.assertEqual((found, token), ([("7", {"name": "a"})], "t9"))
+
+    def test_wrong_response_name_is_not_empty_result(self) -> None:
+        sc = self._sc()
+        self._patch(_esxi_routes(ContinueRetrievePropertiesEx=_empty("DestroyView")))
+        sess = vi.soap_login("esxi.example.test", "u", "p", self.ctx, sc)
+        with self.assertRaises(ValueError):
+            vi.soap_collect_vms(sess, sc, False)
+
+    def test_cr_and_invalid_chars_in_credentials(self) -> None:
+        sc = self._sc()
+        fake = self._patch(_esxi_routes())
+        vi.soap_login("esxi.example.test", "u", "a\rb\nc", self.ctx, sc)
+        root = vi._parse_xml(fake.calls[0]["body"].encode())
+        self.assertEqual(root.find(".//{urn:vim25}password").text, "a\rb\nc")
+        with self.assertRaises(ValueError) as cm:
+            vi.soap_login("esxi.example.test", "u", "bad\x01pw", self.ctx, sc)
+        self.assertNotIn("bad", str(cm.exception))
+        self.assertEqual(len(fake.calls), 1)   # 보낼 수 없는 값이면 요청 자체를 하지 않는다
+
+    def test_timeout_reading_fault_body_is_not_http_error(self) -> None:
+        class SlowBody(io.BytesIO):
+            def read(self, *a):
+                raise TimeoutError("read timed out")
+
+        err = error.HTTPError("https://h/sdk", 500, "x", http.client.HTTPMessage(), SlowBody())
+        self._patch({"RetrieveServiceContent": err})
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(TimeoutError):
+            vi._resolve_backend("h.example.test", self.ctx, "auto")
+
+    def test_flags_only_choose_columns(self) -> None:
+        sc = self._sc()
+        fake = self._patch(_esxi_routes())
+        sess = vi.soap_login("esxi.example.test", "u", "p", self.ctx, sc)
+        recs = vi.soap_collect_vms(sess, sc, details=False, tools=False)
+        self.assertEqual(fake.ops().count("RetrievePropertiesEx"), 1)
+        self.assertEqual({(r["ip_address"], r["guest_hostname"], r["tools_health"]) for r in recs},
+                         {("", "", "")})
+
+    def test_empty_result_and_destroy_on_failure(self) -> None:
+        sc = self._sc()
+        fake = self._patch(_esxi_routes(RetrievePropertiesEx=_empty("RetrievePropertiesEx")))
+        sess = vi.soap_login("esxi.example.test", "u", "p", self.ctx, sc)
+        self.assertEqual(vi.soap_collect_vms(sess, sc, False), [])
+        fake = self._patch(_esxi_routes(
+            RetrievePropertiesEx=("fault", _fault("NotAuthenticated",
+                                                  "The session is not authenticated."))))
+        with self.assertRaises(vi.SoapFault):
+            vi.soap_collect_vms(sess, sc, False)
+        self.assertEqual(fake.ops()[-1], "DestroyView")
+
+    def test_tools_version_mapping_all_documented_values(self) -> None:
+        expected = {
+            "guestToolsCurrent": "OK", "guestToolsUnmanaged": "OK", "guestToolsSupportedNew": "OK",
+            "guestToolsNeedUpgrade": "TOOLS_OUTDATED", "guestToolsSupportedOld": "TOOLS_OUTDATED",
+            "guestToolsNotInstalled": "TOOLS_NOT_INSTALLED",
+            "guestToolsTooOld": "TOOLS_UNSUPPORTED", "guestToolsTooNew": "TOOLS_UNSUPPORTED",
+            "guestToolsBlacklisted": "TOOLS_UNSUPPORTED", "guestToolsSomethingNew": "UNKNOWN",
+        }
+        for ver, verdict in expected.items():
+            mapped = vi._TOOLS_VERSION_MAP.get(ver, ver)
+            self.assertEqual(vi.assess_tools("POWERED_ON", "RUNNING", mapped), verdict, ver)
+        for run, verdict in (("guestToolsRunning", "OK"), ("guestToolsExecutingScripts", "OK"),
+                             ("guestToolsNotRunning", "TOOLS_NOT_RUNNING"), ("", "UNKNOWN"),
+                             ("guestToolsOther", "UNKNOWN")):
+            mapped = vi._TOOLS_RUN_MAP.get(run, run)
+            self.assertEqual(vi.assess_tools("POWERED_ON", mapped, "CURRENT"), verdict, run)
+        self.assertEqual({vi._POWER_MAP[k] for k in ("poweredOn", "poweredOff", "suspended")},
+                         {"POWERED_ON", "POWERED_OFF", "SUSPENDED"})
+
+    def test_paging_stops_at_cap(self) -> None:
+        sc = self._sc()
+        loop = _rp_body(_vm_obj("9", name="x", power="poweredOff"), token="again",
+                        op="ContinueRetrievePropertiesEx")
+
+        class Loop(_SoapOpener):
+            def open(self, req, timeout=None):
+                if b"ContinueRetrievePropertiesEx" in req.data:
+                    return _SoapResp(loop, http.client.HTTPMessage())
+                return super().open(req, timeout)
+
+        p = mock.patch.object(vi.request, "build_opener", return_value=Loop(_esxi_routes()))
+        p.start()
+        self.addCleanup(p.stop)
+        sess = vi.soap_login("esxi.example.test", "u", "p", self.ctx, sc)
+        with mock.patch.object(vi, "_SOAP_MAX_PAGES", 3), self.assertRaises(ValueError):
+            vi.soap_collect_vms(sess, sc, False)
+
+
+class TestMainEsxi(_SoapCase):
+    def _main(self, routes: dict, argv: list, cfg=None) -> tuple:
+        fake = self._patch(routes)
+        cfg = cfg or vi.Config("esxi.example.test", "root", "S3cr3t!pw", False, None)
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        with mock.patch.object(vi, "load_config", return_value=cfg), \
+             mock.patch("sys.argv", ["vcenter_inventory.py", *argv]), \
+             mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+            try:
+                vi.main()
+            except SystemExit as e:
+                code = e.code
+        return fake, out.getvalue(), err.getvalue(), code
+
+    def test_esxi_end_to_end_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            fake, out, err, code = self._main(_esxi_routes(), ["--tools", "--details", "--csv", path])
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+        self.assertIsNone(code)
+        self.assertEqual(fake.ops()[0], "RetrieveServiceContent")
+        self.assertEqual(fake.ops()[-1], "Logout")
+        self.assertIn("HostAgent", err)
+        self.assertIn("Tools  |  N/A=1  OK=1  TOOLS_NOT_INSTALLED=1", out)
+        self.assertEqual(rows[2][rows[0].index("name")], "'=cmd()")
+        for text in (out, err):
+            self.assertNotIn("S3cr3t!pw", text)
+            self.assertNotIn("5232c0ffee", text)
+
+    def test_invalid_login_message_and_no_logout(self) -> None:
+        routes = _esxi_routes(Login=("fault", _fault("InvalidLogin", "Cannot complete login.")))
+        fake, out, err, code = self._main(routes, [])
+        self.assertIn("인증 실패", str(code))
+        self.assertNotIn("S3cr3t!pw", str(code) + out + err)
+        self.assertNotIn("Logout", fake.ops())
+
+    def test_logout_after_collect_failure(self) -> None:
+        routes = _esxi_routes(RetrievePropertiesEx=("fault", _fault("NotAuthenticated", "x")))
+        fake, _, _, code = self._main(routes, [])
+        self.assertIn("NotAuthenticated", str(code))
+        self.assertEqual(fake.ops()[-2:], ["DestroyView", "Logout"])
+
+    def test_config_repr_hides_password(self) -> None:
+        text = repr(vi.Config("h.example.test", "u", "S3cr3t!pw", False, None))
+        self.assertNotIn("S3cr3t!pw", text)
+        self.assertIn("password='***'", text)
+
+    def test_server_fault_text_control_chars_removed(self) -> None:
+        routes = _esxi_routes(RetrievePropertiesEx=("fault", _fault("SystemError", "a\x1b[2Jb")))
+        _, _, _, code = self._main(routes, [])
+        self.assertNotIn("\x1b", str(code))
+
+    def test_bad_ca_file_fails_only_that_target(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            ca = os.path.join(d, "bad.pem")
+            with open(ca, "w", encoding="ascii") as f:
+                f.write("not a certificate")
+            cfg = vi.Config("vc.example.test", "u", "p", False, ca)
+            _, _, _, code = self._main({}, [], cfg=cfg)
+        self.assertIn("통신 오류", str(code))
+
+    def test_plain_five_tuple_config_still_accepted(self) -> None:
+        cfg = vi.Config(*("h.example.test", "u", "p", False, None))
+        self.assertEqual((cfg.api, cfg.cert_sha256), ("auto", None))
+
+
+_PIN_A = "ab" * 32
+
+
+class TestPinConfig(unittest.TestCase):
+    def _load(self, env: dict) -> tuple:
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(vi, "load_env"):
+            return vi.load_config()
+
+    def test_pin_normalized(self) -> None:
+        colon = ":".join(["AB"] * 32)
+        self.assertEqual(self._load(_env(VCENTER_CERT_SHA256=colon)).cert_sha256, _PIN_A)
+        self.assertIsNone(self._load(_env()).cert_sha256)
+
+    def test_bad_pin_and_api_rejected(self) -> None:
+        for kw in ({"VCENTER_CERT_SHA256": "abcd"}, {"VCENTER_CERT_SHA256": "zz" * 32},
+                   {"VCENTER_API": "graphql"}):
+            with self.assertRaises(SystemExit):
+                self._load(_env(**kw))
+
+    def test_pin_skips_missing_ca_file_check(self) -> None:
+        cfg = self._load(_env(VCENTER_CA_FILE="definitely_missing_ca.pem", VCENTER_CERT_SHA256=_PIN_A))
+        self.assertEqual(cfg.cert_sha256, _PIN_A)
+
+    def test_api_values(self) -> None:
+        self.assertEqual(self._load(_env()).api, "auto")
+        self.assertEqual(self._load(_env(VCENTER_API="SOAP")).api, "soap")
+
+    def test_pinned_context_replaces_chain_and_hostname_checks(self) -> None:
+        ctx = vi._ssl_context(True, None, _PIN_A)
+        self.assertIsInstance(ctx, vi._PinnedContext)
+        self.assertFalse(ctx.check_hostname)
+        self.assertEqual(ctx.pin_sha256, _PIN_A)
+
+
+class _FakeSSLSock:
+    def __init__(self, der: bytes | None) -> None:
+        self.der = der
+        self.closed = False
+        self.sent = b""
+
+    def getpeercert(self, binary_form=False):
+        return self.der
+
+    def sendall(self, data):
+        self.sent += data
+
+    def close(self):
+        self.closed = True
+
+
+class TestPinFakeSocket(unittest.TestCase):
+    der = b"fake-der-certificate"
+
+    def _wrap(self, pin: str, der: bytes | None) -> tuple:
+        fake = _FakeSSLSock(der)
+        ctx = vi._PinnedContext.create(pin)
+        with mock.patch.object(ssl.SSLContext, "wrap_socket", return_value=fake):
+            try:
+                return ctx.wrap_socket(object(), server_hostname="h"), fake, None
+            except vi.CertPinMismatch as e:
+                return None, fake, e
+
+    def test_match_returns_socket(self) -> None:
+        pin = hashlib.sha256(self.der).hexdigest().upper()
+        got, fake, err = self._wrap(pin, self.der)
+        self.assertIs(got, fake)
+        self.assertIsNone(err)
+        self.assertFalse(fake.closed)
+
+    def test_mismatch_closes_and_shows_observed(self) -> None:
+        got, fake, err = self._wrap(_PIN_A, self.der)
+        self.assertIsNone(got)
+        self.assertTrue(fake.closed)
+        self.assertEqual(fake.sent, b"")
+        observed = vi.format_fingerprint(hashlib.sha256(self.der).hexdigest())
+        self.assertIn(observed, str(err))
+
+    def test_missing_cert_fails_closed(self) -> None:
+        self.assertIsNotNone(self._wrap(_PIN_A, None)[2])
+
+
+def _make_cert(d: str) -> tuple:
+    cert, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                    "-out", cert, "-days", "2", "-subj", "/CN=vmpulse-test/DC=example",
+                    "-addext", "subjectAltName=IP:127.0.0.1"],
+                   check=True, capture_output=True, timeout=60)
+    with open(cert, encoding="ascii") as f:
+        der = ssl.PEM_cert_to_DER_cert(f.read())
+    return cert, key, hashlib.sha256(der).hexdigest()
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl CLI 필요(테스트 인증서 생성)")
+class TestPinLiveTls(unittest.TestCase):
+    """로컬 TLS 서버로 실제 핸드셰이크. 지문이 다르면 서버가 요청을 하나도 받지 않아야 한다."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import http.server
+        import threading
+
+        cls.tmp = tempfile.TemporaryDirectory()
+        cert, key, cls.fp = _make_cert(cls.tmp.name)
+        cls.seen = []
+        cls.raw = []
+        seen, raw = cls.seen, cls.raw
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def handle(self) -> None:
+                # 요청 줄 파싱 전에 소켓에 들어온 바이트(일부라도)를 남긴다.
+                try:
+                    raw.append(self.rfile.peek(1)[:16])
+                except OSError:
+                    raw.append(b"")
+                super().handle()
+
+            def do_GET(self) -> None:
+                seen.append(self.path)
+                body = b'"ok"'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a) -> None:
+                pass
+
+        class S(http.server.HTTPServer):
+            def handle_error(self, *a) -> None:
+                pass
+
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(cert, key)
+        cls.srv = S(("127.0.0.1", 0), H)
+        cls.srv.socket = sctx.wrap_socket(cls.srv.socket, server_side=True)
+        cls.host = f"127.0.0.1:{cls.srv.server_port}"
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.tmp.cleanup()
+
+    def setUp(self) -> None:
+        del self.seen[:]
+        del self.raw[:]
+
+    def _get(self, pin: str) -> Any:
+        req = request.Request(f"https://{self.host}/api/x", headers={"vmware-api-session-id": "tok"})
+        return vi._open(req, vi._ssl_context(False, None, pin), timeout=5)
+
+    def test_default_context_rejects_self_signed(self) -> None:
+        req = request.Request(f"https://{self.host}/api/x")
+        with self.assertRaises(error.URLError) as cm:
+            vi._open(req, vi._ssl_context(False), timeout=5)
+        self.assertIsInstance(cm.exception.reason, ssl.SSLCertVerificationError)
+
+    def test_pin_match_allows_request(self) -> None:
+        self.assertEqual(self._get(vi.format_fingerprint(self.fp)), "ok")
+        self.assertEqual(self.seen, ["/api/x"])
+
+    def test_pin_mismatch_sends_no_request(self) -> None:
+        with self.assertRaises(error.URLError) as cm:
+            self._get(_PIN_A)
+        self.assertIsInstance(cm.exception.reason, vi.CertPinMismatch)
+        self.assertIn(vi.format_fingerprint(self.fp), str(cm.exception.reason))
+        # 서버는 연결을 순서대로 처리하므로 다음 요청이 끝나면 앞 연결의 기록도 끝나 있다.
+        self.assertEqual(self._get(self.fp), "ok")
+        # 지문이 틀린 연결은 핸들러까지 오지 않거나(서버 accept 단계에서 끝남) 빈 바이트만 남긴다.
+        self.assertEqual([r for r in self.raw if r], [self.raw[-1]])
+        self.assertTrue(self.raw[-1].startswith(b"GET /api/x"))
+        self.assertEqual(self.seen, ["/api/x"])
+
+    def test_show_cert_output(self) -> None:
+        text = vi.show_cert(self.host, self.fp)
+        self.assertIn("CN=vmpulse-test", text)
+        self.assertIn("IP Address:127.0.0.1", text)
+        self.assertIn(f"SHA-256     {vi.format_fingerprint(self.fp)}", text)
+        self.assertIn("pin         일치", text)
+        self.assertIn(f"VCENTER_CERT_SHA256={vi.format_fingerprint(self.fp)}", text)
+        self.assertEqual(self.seen, [])   # HTTP 요청은 보내지 않는다
+
+    def test_collect_one_pin_mismatch_exits_with_observed(self) -> None:
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as cm:
+            vi._collect_one(self.host, "u", "p", False, None, args, api="auto", pin=_PIN_A)
+        self.assertIn(vi.format_fingerprint(self.fp), str(cm.exception.code))
+        self.assertEqual(self.seen, [])
+
+
+class TestShowCertCli(unittest.TestCase):
+    def _run(self, argv: list, env_text: str | None = None) -> tuple:
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            argv = list(argv)
+            if env_text is not None:
+                path = os.path.join(d, "esxi.env")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(env_text)
+                argv += ["--env", path, "--env", path]   # 여러 대 모드(file_only)
+            with mock.patch.object(vi, "show_cert", return_value="CERT") as sc, \
+                 mock.patch.object(vi, "load_config") as lc, \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv]), \
+                 mock.patch("sys.stdout", out):
+                vi.main()
+        lc.assert_not_called()   # 계정, 비밀번호를 읽지 않는다
+        return sc, out.getvalue()
+
+    def test_explicit_host(self) -> None:
+        sc, out = self._run(["--show-cert", "192.0.2.10"])
+        sc.assert_called_once_with("192.0.2.10", None)
+        self.assertEqual(out.strip(), "CERT")
+
+    def test_host_from_env_without_credentials(self) -> None:
+        pin = ":".join(["AB"] * 32)
+        sc, _ = self._run(["--show-cert"], f"VCENTER_HOST=192.0.2.20\nVCENTER_CERT_SHA256={pin}\n")
+        self.assertEqual(sc.call_args_list, [mock.call("192.0.2.20", _PIN_A)] * 2)
+
+    def test_bad_host_rejected(self) -> None:
+        with mock.patch("sys.argv", ["vcenter_inventory.py", "--show-cert", "https://x/"]), \
+             self.assertRaises(SystemExit):
+            vi.main()
+
+    def test_format_without_decoder(self) -> None:
+        with mock.patch.object(vi, "fetch_peer_cert", return_value=b"der"), \
+             mock.patch.object(vi, "describe_cert", return_value={}):
+            text = vi.show_cert("192.0.2.10")
+        self.assertIn(vi.format_fingerprint(hashlib.sha256(b"der").hexdigest()), text)
+
+
+class TestMultiEnv(unittest.TestCase):
+    def test_each_file_keeps_its_own_api_and_pin(self) -> None:
+        calls = []
+
+        def fake_collect(host, user, password, insecure, cafile, args, api="auto", pin=None):
+            calls.append((host, user, api, pin))
+            if host == "bad.example.test":
+                sys.exit("접속 실패")
+            return [{"vm_id": "1", "name": f"vm-{host}", "power_state": "POWERED_ON",
+                     "health": "running", "ip_address": "", "tools_health": ""}]
+
+        files = {
+            "esxi.env": "VCENTER_HOST=192.0.2.30\nVCENTER_USER=root\nVCENTER_PASSWORD=a\n"
+                        f"VCENTER_API=soap\nVCENTER_CERT_SHA256={_PIN_A}\n",
+            "vc.env": "VCENTER_HOST=vc.example.test\nVCENTER_USER=ro\nVCENTER_PASSWORD=b\n",
+            "bad.env": "VCENTER_HOST=bad.example.test\nVCENTER_USER=x\nVCENTER_PASSWORD=c\n",
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            argv = []
+            for name, text in files.items():
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+                argv += ["--env", os.path.join(d, name)]
+            # 셸 환경변수는 여러 대 모드에서 섞이지 않아야 한다.
+            with mock.patch.dict(os.environ, {"VCENTER_API": "rest"}, clear=False), \
+                 mock.patch.object(vi, "_collect_one", side_effect=fake_collect), \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv]), \
+                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), \
+                 self.assertRaises(SystemExit) as cm:
+                vi.main()
+        self.assertEqual(calls, [("192.0.2.30", "root", "soap", _PIN_A),
+                                 ("vc.example.test", "ro", "auto", None),
+                                 ("bad.example.test", "x", "auto", None)])
+        self.assertIn("3대 중 1대 실패", str(cm.exception.code))
+        self.assertIn("vCenter  |  192.0.2.30=1  vc.example.test=1", out.getvalue())
 
 
 if __name__ == "__main__":
