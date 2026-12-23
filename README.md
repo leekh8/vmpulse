@@ -29,6 +29,9 @@ python vcenter_inventory.py             # VM list + power state
 python vcenter_inventory.py --details   # also resolve guest IP/hostname (needs VMware Tools)
 python vcenter_inventory.py --tools     # also check VMware Tools on powered-on VMs
 python vcenter_inventory.py --csv out.csv
+python vcenter_inventory.py --json out.json                # or --json - for stdout instead of the table
+python vcenter_inventory.py --diff last.csv --csv last.csv # what changed since the last run, then update it
+python vcenter_inventory.py --tools --fail-on-issues       # exit 3 if any VM needs attention (cron, monitoring)
 python vcenter_inventory.py --env vc1.env --env esxi1.env   # several targets in one table
 python vcenter_inventory.py --show-cert                     # print the server certificate, no login
 ```
@@ -162,6 +165,79 @@ variables are not mixed in), a `vcenter` column is added and a per-host count li
 is printed. A target that fails is reported and skipped; the others still run, and
 the exit code is 1.
 
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Inventory collected. With `--fail-on-issues`, also no VM needs attention |
+| `1` | Configuration, connection, TLS or API error, or at least one `--env` target failed |
+| `2` | Invalid command-line arguments (argparse) |
+| `3` | `--fail-on-issues` and at least one VM needs attention |
+
+A VM needs attention when its power state is unknown (`health=unknown`) or, with
+`--tools`, its `tools_health` is anything other than `OK` or `N/A`. Powered-off VMs are
+not issues. Without `--tools` only the power state is checked (a note is printed). A
+target failure (`1`) takes precedence over issues (`3`). The table, CSV and JSON are
+written before the exit code is set, and `--json` always carries `summary.issues`.
+
+## What changed since the last run
+
+`--diff PREV.csv` compares this run with a CSV written earlier by `--csv` and prints the
+VMs that were added, removed or changed:
+
+```text
+지난 CSV 대비 (last.csv)  |  추가 1대  삭제 1대  변경 2대(2항목)
++ [192.0.2.10] vm-1201  build-runner-08
+- [192.0.2.10] vm-1190  build-runner-07
+~ [192.0.2.10] vm-1043  web-prod-02  power_state: POWERED_ON -> POWERED_OFF
+~ [192.0.2.10] vm-1042  db-prod-01  tools_health: OK -> TOOLS_OUTDATED
+```
+
+- VMs are matched on `(vcenter, vm_id)`, so the same `vm-1042` on two vCenters stays two
+  VMs. A CSV from an older version without the `vcenter` column is matched on `vm_id` alone;
+  that is refused (with a note, the run continues) when the run has several `--env` targets.
+  Added and removed count VMs; changed counts VMs, with the number of changed columns in brackets.
+- Compared columns: `name`, `power_state`, `health`, `cpu`, `memory_mib`, and `tools_health`
+  when both runs have it (a run without `--tools` leaves it empty and is not reported as a change).
+  Guest IP and hostname are not compared.
+- The previous file is read before connecting, so `--diff last.csv --csv last.csv` compares
+  against the old content and then replaces it. A missing file is treated as the first run;
+  a file without a `vm_id` column stops the run before any login.
+- When some `--env` target fails, removals are not reported (its VMs would all look removed),
+  and if `--csv` points at the same file as `--diff` the baseline is kept instead of being
+  replaced by the partial result.
+- A run that collects zero VMs does not write a CSV (existing behavior), so the baseline is
+  not replaced in that case either.
+- The diff is also included in `--json` output under `diff`. It does not change the exit code.
+
+## JSON output
+
+`--json PATH` writes a machine-readable report next to the table; `--json -` prints
+it to stdout instead of the table (status lines still go to stderr), so it can be piped
+into `jq` or a monitoring agent.
+
+```json
+{
+  "tool": "vmpulse",
+  "schema_version": 1,
+  "generated_at": "2026-12-23T01:00:00+00:00",
+  "targets": [
+    {"env": "vc1.env", "host": "192.0.2.10", "ok": true, "vms": 3, "error": null}
+  ],
+  "summary": {"total": 3, "health": {"running": 2, "stopped": 1}, "tools_health": {}, "issues": 0},
+  "vms": [{"vcenter": "192.0.2.10", "vm_id": "vm-1042", "name": "db-prod-01", "...": "..."}]
+}
+```
+
+- `vms` has the same keys as the CSV columns. Values are not formula-escaped (JSON is not
+  opened by a spreadsheet).
+- With several `--env` files, a failed target is listed with `"ok": false` and its error,
+  and the run still exits 1. With a single target, a failure exits 1 before any JSON is written.
+- The output is ASCII only: non-ASCII and control characters are written as `\uXXXX`, so
+  it is safe on any console code page and cannot carry terminal escape sequences.
+- No credentials are included; a target is identified by its settings file path and host.
+  `--json` must not name the `--csv` file or the `--diff` baseline.
+
 ## Configuration
 
 All environment-specific values live in `.env` (git-ignored). Nothing about any
@@ -179,12 +255,14 @@ particular environment is hard-coded; see `.env.example`.
 ### Security behavior
 
 - TLS certificate and hostname verification are on by default. They are replaced only by an explicit `VCENTER_CERT_SHA256` pin (checked before any HTTP request byte is sent to the server; with an HTTPS proxy, the proxy `CONNECT` line goes out first) or turned off by an explicit `VCENTER_INSECURE=true`.
-- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. The SOAP session cookie is kept in memory only and is never printed.
+- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. On Linux and macOS a settings file that holds `VCENTER_PASSWORD` and is grants any permission to group or others prints a `chmod 600` warning (the run continues). If a server echoes the password back in an error, it is replaced with `***` before the message is printed or stored in `--json`. The SOAP session cookie is kept in memory only and is never printed.
 - SOAP request XML escapes the user name, password and every server-provided value; characters XML 1.0 cannot carry are refused before sending. SOAP responses are parsed with DOCTYPE and entity declarations rejected, are capped at 16 MiB, and must carry the response element of the call that was made.
-- Server-provided text shown on the terminal (fault messages, certificate fields) has control characters replaced.
+- Server-provided text shown on the terminal (VM names, guest IPs, HTTP status reasons, fault and error messages, certificate fields) has control characters replaced with `?`, so a VM named with an escape sequence cannot drive the terminal.
+- REST (JSON) responses are capped at 16 MiB as well; a larger body stops the run instead of filling memory.
 - Redirects are refused, because `urllib` would resend the `Authorization`, session and cookie headers to the new location.
 - Every request has a 30 second timeout. Once a session exists, the tool tries to delete it on exit, on success and on failure (SOAP: `DestroyView` for the container view, then `Logout`). These cleanup calls are best effort: a failure is ignored, and the server also expires idle sessions.
 - VM IDs from the server are percent-encoded as a single path segment; `.`, `..` and IDs that cannot be encoded are skipped for that VM only.
+- CSV files are written to a temporary file in the same directory and then renamed into place, so a failed run never leaves a half-written file. On POSIX the file is created with mode `0600` (owner only), because the inventory lists internal IPs and hostnames.
 - CSV cells that start with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` so a VM name or guest hostname cannot run as a spreadsheet formula.
 
 ## Roadmap
@@ -193,6 +271,7 @@ particular environment is hard-coded; see `.env.example`.
 - [x] Stage 2: VMware Tools health (run state + version status)
 - [x] Standalone ESXi through vim25 SOAP, certificate pinning, several targets per run
 - [ ] Stage 3: Google Sheets upsert (manual columns preserved, missing VMs flagged not deleted)
+- [x] Output for scheduled runs: `--json`, `--diff`, exit code `3` with `--fail-on-issues`
 - [ ] Stage 4: scheduled run (Task Scheduler / cron)
 
 ## License

@@ -79,6 +79,247 @@ class TestWriteCsv(unittest.TestCase):
             self.assertFalse(os.path.exists(path))
 
 
+class TestTerminalOutputSanitized(unittest.TestCase):
+    """서버가 정한 값(VM 이름, 상태 줄 등)의 제어문자가 터미널에 그대로 나가지 않는다."""
+
+    def test_table_replaces_escape_sequences(self) -> None:
+        recs = [{"vm_id": "vm-1", "name": "evil\x1b]0;pwn\x07\x1b[2J", "power_state": "POWERED_ON",
+                 "health": "running", "ip_address": "192.0.2.5\n", "tools_health": ""}]
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            vi.print_table(recs)
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertNotIn("\x07", out.getvalue())
+        self.assertIn("evil?]0;pwn??[2J", out.getvalue())
+
+    def test_table_sorts_null_names(self) -> None:
+        recs = [{"vm_id": "vm-1", "name": None, "power_state": "POWERED_ON", "health": "running"},
+                {"vm_id": "vm-2", "name": "b", "power_state": "POWERED_ON", "health": "running"}]
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            vi.print_table(recs)
+        self.assertNotIn("None", out.getvalue())
+        self.assertIn("총 2대", out.getvalue())
+
+    def test_http_reason_is_sanitized(self) -> None:
+        err = error.HTTPError("https://vcenter.example.com/api/session", 503,
+                              "Busy\x1b[31mRED", None, None)
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=err), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "p", False, None, args, api="rest")
+        self.assertNotIn("\x1b", str(cm.exception.code))
+        self.assertIn("Busy?[31mRED", str(cm.exception.code))
+
+    def test_password_echoed_by_server_is_masked(self) -> None:
+        err = error.HTTPError("https://vcenter.example.com/api/session", 400,
+                              "bad user u pass S3cr3t!pw", None, None)
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=err), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "S3cr3t!pw", False, None, args, api="rest")
+        self.assertNotIn("S3cr3t!pw", str(cm.exception.code))
+        self.assertIn("pass ***", str(cm.exception.code))
+
+    def test_password_with_control_char_is_masked(self) -> None:
+        err = error.HTTPError("https://vcenter.example.com/api/session", 400,
+                              "pass Ab\tcd-9", None, None)
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=err), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "Ab\tcd-9", False, None, args, api="rest")
+        self.assertNotIn("cd-9", str(cm.exception.code))
+        self.assertIn("pass ***", str(cm.exception.code))
+
+    def test_transport_error_text_is_sanitized(self) -> None:
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=ValueError("bad\x1b[2Jbody")), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "p", False, None, args, api="rest")
+        self.assertNotIn("\x1b", str(cm.exception.code))
+
+
+class TestAtomicCsv(unittest.TestCase):
+    def test_failure_keeps_previous_file_and_leaves_no_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv([{"vm_id": "vm-1", "name": "old"}], path)
+            with mock.patch.object(vi.csv.DictWriter, "writerows", side_effect=OSError("disk full")), \
+                 self.assertRaises(OSError):
+                write_csv([{"vm_id": "vm-2", "name": "new"}], path)
+            with open(path, encoding="utf-8-sig") as f:
+                self.assertIn("old", f.read())
+            self.assertEqual(os.listdir(d), ["out.csv"])
+
+    def test_overwrite_replaces_content(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv([{"vm_id": "vm-1", "name": "old"}], path)
+            write_csv([{"vm_id": "vm-2", "name": "new"}], path)
+            with open(path, encoding="utf-8-sig") as f:
+                text = f.read()
+        self.assertIn("new", text)
+        self.assertNotIn("old", text)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX 권한 비트")
+    def test_file_is_owner_only(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv([{"vm_id": "vm-1"}], path)
+            self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+
+    def test_columns_are_union_and_null_is_blank(self) -> None:
+        recs = [{"vm_id": "vm-1", "name": None}, {"vm_id": "vm-2", "name": "b", "extra": "x"}]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv(recs, path)
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0], {"vm_id": "vm-1", "name": "", "extra": ""})
+        self.assertEqual(rows[1]["extra"], "x")
+
+
+class TestDiffInventory(unittest.TestCase):
+    PREV = [
+        {"vcenter": "vc.example.test", "vm_id": "vm-1", "name": "'=x()", "power_state": "POWERED_ON",
+         "health": "running", "cpu": "2", "memory_mib": "1024", "tools_health": "OK"},
+        {"vcenter": "vc.example.test", "vm_id": "vm-2", "name": "b", "power_state": "POWERED_ON",
+         "health": "running", "cpu": "1", "memory_mib": "512", "tools_health": ""},
+    ]
+
+    def _cur(self, **over: Any) -> dict:
+        rec = {"vcenter": "vc.example.test", "vm_id": "vm-1", "name": "=x()",
+               "power_state": "POWERED_ON", "health": "running", "cpu": 2, "memory_mib": 1024,
+               "tools_health": "OK"}
+        rec.update(over)
+        return rec
+
+    def test_same_values_in_csv_form_are_not_changes(self) -> None:
+        # 수식 이스케이프된 이름, 문자열 "2" 와 정수 2 는 같은 값이다.
+        d = vi.diff_inventory(self.PREV[:1], True, [self._cur()])
+        self.assertEqual((d["added"], d["removed"], d["changed"]), ([], [], []))
+
+    def test_changes_added_removed(self) -> None:
+        d = vi.diff_inventory(self.PREV, True,
+                              [self._cur(cpu=4, tools_health="TOOLS_OUTDATED"),
+                               self._cur(vm_id="vm-3", name="c")])
+        self.assertEqual([(c["field"], c["before"], c["after"]) for c in d["changed"]],
+                         [("cpu", "2", "4"), ("tools_health", "OK", "TOOLS_OUTDATED")])
+        self.assertEqual([a["vm_id"] for a in d["added"]], ["vm-3"])
+        self.assertEqual([r["vm_id"] for r in d["removed"]], ["vm-2"])
+
+    def test_old_csv_with_several_vcenters_is_refused(self) -> None:
+        prev = [{k: v for k, v in self.PREV[0].items() if k != "vcenter"}]
+        with self.assertRaises(ValueError):
+            vi.diff_inventory(prev, False, [self._cur(), self._cur(vcenter="vc2.example.test")])
+
+    def test_old_csv_refused_when_several_targets_even_if_one_answered(self) -> None:
+        prev = [{k: v for k, v in self.PREV[0].items() if k != "vcenter"}]
+        with self.assertRaises(ValueError):
+            vi.diff_inventory(prev, False, [self._cur()], several_targets=True)
+
+    def test_reads_back_long_fields(self) -> None:
+        long_name = "n" * 200_000   # csv 모듈 기본 칸 한도(131072)보다 길다
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "last.csv")
+            write_csv([self._cur(name=long_name)], path)
+            rows, has_vc = vi.read_previous_csv(path)
+        self.assertEqual(rows[0]["name"], long_name)
+        self.assertTrue(has_vc)
+        self.assertEqual(csv.field_size_limit(), 131072)   # 전역 한도는 되돌린다
+
+    def test_tools_health_ignored_when_one_side_ran_without_tools(self) -> None:
+        d = vi.diff_inventory(self.PREV[:1], True, [self._cur(tools_health="")])
+        self.assertEqual(d["changed"], [])
+
+    def test_same_vm_id_on_two_vcenters_is_two_vms(self) -> None:
+        d = vi.diff_inventory(self.PREV[:1], True, [self._cur(), self._cur(vcenter="vc2.example.test")])
+        self.assertEqual([(a["vcenter"], a["vm_id"]) for a in d["added"]],
+                         [("vc2.example.test", "vm-1")])
+
+    def test_old_csv_without_vcenter_matches_by_vm_id(self) -> None:
+        prev = [{k: v for k, v in self.PREV[0].items() if k != "vcenter"}]
+        d = vi.diff_inventory(prev, False, [self._cur()])
+        self.assertEqual((d["added"], d["removed"], d["changed"]), ([], [], []))
+
+    def test_removed_suppressed_after_partial_failure(self) -> None:
+        d = vi.diff_inventory(self.PREV, True, [self._cur()], report_removed=False)
+        self.assertEqual(d["removed"], [])
+        self.assertTrue(d["removed_skipped"])
+
+    def test_print_diff_sanitizes(self) -> None:
+        d = vi.diff_inventory([], True, [self._cur(vm_id="vm-9", name="a\x1b[2J")])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            vi.print_diff(d, "last.csv")
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("+ [vc.example.test] vm-9  a?[2J", out.getvalue())
+
+
+class TestFindIssues(unittest.TestCase):
+    def test_issue_rules(self) -> None:
+        recs = [
+            {"health": "running", "tools_health": "OK"},
+            {"health": "stopped", "tools_health": "N/A"},
+            {"health": "running", "tools_health": ""},
+            {"health": "unknown", "tools_health": ""},
+            {"health": "running", "tools_health": "TOOLS_OUTDATED"},
+            {"health": "running", "tools_health": "UNKNOWN"},
+        ]
+        self.assertEqual(vi.find_issues(recs), recs[3:])
+
+    def test_target_failure_beats_issue_exit_code(self) -> None:
+        def fake_collect(host, *a, **kw):
+            if host == "bad.example.test":
+                sys.exit("접속 실패")
+            return [{"vm_id": "vm-1", "name": "a", "health": "unknown", "tools_health": ""}]
+
+        with tempfile.TemporaryDirectory() as d:
+            argv = []
+            for name, host in (("ok.env", "vc.example.test"), ("bad.env", "bad.example.test")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(f"VCENTER_HOST={host}\nVCENTER_USER=u\nVCENTER_PASSWORD=p\n")
+                argv += ["--env", os.path.join(d, name)]
+            with mock.patch.object(vi, "_collect_one", side_effect=fake_collect), \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv, "--fail-on-issues"]), \
+                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()), \
+                 self.assertRaises(SystemExit) as cm:
+                vi.main()
+        self.assertIn("1대 실패", str(cm.exception.code))   # 문자열 = 종료 코드 1
+
+
+class TestDiffBaselineOnPartialFailure(unittest.TestCase):
+    def test_baseline_kept_when_a_target_fails(self) -> None:
+        def fake_collect(host, *a, **kw):
+            if host == "bad.example.test":
+                sys.exit("접속 실패")
+            return [{"vm_id": "vm-1", "name": "a", "power_state": "POWERED_ON", "health": "running"}]
+
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, "last.csv")
+            write_csv([{"vcenter": "bad.example.test", "vm_id": "vm-7", "name": "keep"}], base)
+            argv = []
+            for name, host in (("ok.env", "vc.example.test"), ("bad.env", "bad.example.test")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(f"VCENTER_HOST={host}\nVCENTER_USER=u\nVCENTER_PASSWORD=p\n")
+                argv += ["--env", os.path.join(d, name)]
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(vi, "_collect_one", side_effect=fake_collect), \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv, "--diff", base, "--csv", base]), \
+                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), \
+                 self.assertRaises(SystemExit):
+                vi.main()
+            with open(base, encoding="utf-8-sig") as f:
+                self.assertIn("keep", f.read())
+        self.assertIn("덮어쓰지 않습니다", err.getvalue())
+        self.assertIn("삭제 0대", out.getvalue())
+        self.assertIn("삭제 판정은 생략", out.getvalue())
+
+
 class TestLoadEnv(unittest.TestCase):
     def test_parses_and_skips_comments_and_blanks(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -119,6 +360,44 @@ class TestLoadEnv(unittest.TestCase):
             finally:
                 os.environ.pop("VMPULSE_TEST_Q1", None)
                 os.environ.pop("VMPULSE_TEST_Q2", None)
+
+
+class TestEnvPermissionWarning(unittest.TestCase):
+    def test_mode_bits(self) -> None:
+        self.assertFalse(vi._mode_is_shared(0o100600))
+        self.assertFalse(vi._mode_is_shared(0o100400))
+        self.assertTrue(vi._mode_is_shared(0o100640))
+        self.assertTrue(vi._mode_is_shared(0o100604))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX 권한 비트")
+    def test_warns_only_for_shared_file_with_password(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.env")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("VCENTER_HOST=vc.example.test\nVCENTER_PASSWORD=x\n")
+            os.chmod(path, 0o644)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                vi.read_env(path)
+            self.assertIn("chmod 600", err.getvalue())
+            self.assertNotIn("=x", err.getvalue())
+            os.chmod(path, 0o600)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                vi.read_env(path)
+            self.assertEqual(err.getvalue(), "")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX 권한 비트")
+    def test_no_warning_without_password(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.env")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("VCENTER_HOST=vc.example.test\n")
+            os.chmod(path, 0o644)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                vi.read_env(path)
+            self.assertEqual(err.getvalue(), "")
 
 
 class TestCsvInjection(unittest.TestCase):
@@ -271,6 +550,30 @@ class TestRequests(_OpenerCase):
         fake = self._patch({"/api/session": json.dumps("tok").encode()})
         self.assertEqual(vi.login("vcenter.example.com", "u", "p", self.ctx), "tok")
         self.assertEqual(fake.calls[0][2], vi.DEFAULT_TIMEOUT)
+
+    def test_oversized_json_response_is_refused(self) -> None:
+        self._patch({"/api/vcenter/vm": b"[" + b" " * 64 + b"]"})
+        with mock.patch.object(vi, "MAX_JSON_RESPONSE", 32), self.assertRaises(ValueError):
+            vi.collect_vms("vcenter.example.com", "tok", self.ctx, False)
+
+    def test_json_response_read_is_bounded(self) -> None:
+        sizes = []
+
+        class _Bounded(_Resp):
+            def read(self, n=-1):
+                sizes.append(n)
+                return super().read(n)
+
+        fake = self._patch({})
+        fake.open = lambda req, timeout=None: _Bounded(b"[]")
+        vi.collect_vms("vcenter.example.com", "tok", self.ctx, False)
+        self.assertEqual(sizes, [vi.MAX_JSON_RESPONSE + 1])   # 전체를 읽은 뒤 재지 않는다
+
+    def test_json_response_at_cap_is_read(self) -> None:
+        body = b"[]" + b" " * 30
+        self._patch({"/api/vcenter/vm": body})
+        with mock.patch.object(vi, "MAX_JSON_RESPONSE", len(body)):
+            self.assertEqual(vi.collect_vms("vcenter.example.com", "tok", self.ctx, False), [])
 
     def test_login_rejects_non_string_token(self) -> None:
         self._patch({"/api/session": b'{"value": "tok"}'})
@@ -958,6 +1261,133 @@ class TestMainEsxi(_SoapCase):
             self.assertNotIn("S3cr3t!pw", text)
             self.assertNotIn("5232c0ffee", text)
 
+    def test_json_file_has_targets_summary_and_vms(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.json")
+            _, out, err, code = self._main(_esxi_routes(), ["--tools", "--json", path])
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+        self.assertIsNone(code)
+        self.assertIn("총 3대", out)          # 파일로 낼 때는 표도 그대로 나온다
+        doc = json.loads(raw)
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(doc["targets"], [{"env": ".env", "host": "esxi.example.test", "ok": True,
+                                           "vms": 3, "error": None}])
+        self.assertEqual(doc["summary"]["total"], 3)
+        self.assertEqual(doc["summary"]["tools_health"],
+                         {"N/A": 1, "OK": 1, "TOOLS_NOT_INSTALLED": 1})
+        self.assertEqual(sorted(v["vm_id"] for v in doc["vms"]), ["1", "2", "3"])
+        # JSON은 수식 이스케이프를 하지 않는다(스프레드시트 형식이 아니다).
+        self.assertIn("=cmd()", [v["name"] for v in doc["vms"]])
+        self.assertNotIn("S3cr3t!pw", raw + out + err)
+        self.assertNotIn("5232c0ffee", raw)
+
+    def test_json_stdout_replaces_table_and_is_ascii(self) -> None:
+        routes = _esxi_routes(RetrievePropertiesEx=_rp_body(
+            _vm_obj("1", name="\uac00\x9b2J", power="poweredOn", cpu="1", mem="1")))
+        _, out, err, code = self._main(routes, ["--json", "-"])
+        self.assertIsNone(code)
+        self.assertNotIn("총 ", out)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x9b", out)    # C1 CSI. XML 1.0이 실어 나를 수 있는 제어문자
+        self.assertEqual(json.loads(out)["vms"][0]["name"], "\uac00\x9b2J")
+
+    def test_diff_against_previous_csv_then_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "last.csv")
+            _, _, _, code = self._main(_esxi_routes(), ["--tools", "--csv", path])
+            self.assertIsNone(code)
+            # 2번 VM이 사라지고, 3번이 켜지고, 4번이 새로 생겼다. =cmd() 이름은 그대로다.
+            routes = _esxi_routes(
+                RetrievePropertiesEx=_rp_body(
+                    _vm_obj("1", name="web", power="poweredOn", cpu="2", mem="4096",
+                            run="guestToolsRunning", ver="guestToolsCurrent")
+                    + _vm_obj("3", name="off", power="poweredOn", cpu="1", mem="1024",
+                              run="guestToolsRunning", ver="guestToolsCurrent")
+                    + _vm_obj("4", name="new", power="poweredOff", cpu="1", mem="512")))
+            jpath = os.path.join(d, "out.json")
+            _, out, _, code = self._main(
+                routes, ["--tools", "--diff", path, "--csv", path, "--json", jpath])
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                ids = [r["vm_id"] for r in csv.DictReader(f)]
+            with open(jpath, encoding="utf-8") as f:
+                doc = json.load(f)
+        self.assertIsNone(code)
+        self.assertIn("추가 1대  삭제 1대  변경 1대(3항목)", out)
+        self.assertIn("+ [esxi.example.test] 4  new", out)
+        self.assertIn("- [esxi.example.test] 2  '=cmd()", out)
+        self.assertIn("~ [esxi.example.test] 3  off  power_state: POWERED_OFF -> POWERED_ON", out)
+        self.assertIn("tools_health: N/A -> OK", out)
+        self.assertNotIn("  1  web", out)                # 바뀌지 않은 VM은 나오지 않는다
+        self.assertEqual(sorted(ids), ["1", "3", "4"])   # 비교 뒤에 새 결과로 덮어썼다
+        self.assertEqual([e["vm_id"] for e in doc["diff"]["added"]], ["4"])
+        self.assertFalse(doc["diff"]["removed_skipped"])
+
+    def test_csv_and_json_same_path_is_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out")
+            fake, _, err, code = self._main(_esxi_routes(), ["--csv", path, "--json", path])
+        self.assertEqual(code, 2)
+        self.assertEqual(fake.calls, [])
+
+    def test_json_over_diff_baseline_is_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "last.csv")
+            fake, _, _, code = self._main(_esxi_routes(), ["--diff", path, "--json", path])
+        self.assertEqual(code, 2)
+        self.assertEqual(fake.calls, [])
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name == "posix", "POSIX 심볼릭 링크")
+    def test_same_path_through_symlinked_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, "data")
+            os.mkdir(real)
+            os.symlink(real, os.path.join(d, "alias"))
+            self.assertTrue(vi._same_path(os.path.join(real, "out"), os.path.join(d, "alias", "out")))
+
+    def test_diff_missing_file_is_first_run(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "none.csv")
+            _, out, err, code = self._main(_esxi_routes(), ["--diff", path])
+        self.assertIsNone(code)
+        self.assertIn("비교를 건너뜁니다", err)
+        self.assertNotIn("지난 CSV 대비", out)
+
+    def test_diff_bad_file_stops_before_connecting(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bad.csv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("a,b\n1,2\n")
+            fake, _, _, code = self._main(_esxi_routes(), ["--diff", path])
+        self.assertIn("vm_id", str(code))
+        self.assertEqual(fake.calls, [])
+
+    def test_fail_on_issues_exit_code(self) -> None:
+        # 기본 경로에는 TOOLS_NOT_INSTALLED VM이 하나 있다.
+        _, out, err, code = self._main(_esxi_routes(), ["--tools", "--fail-on-issues"])
+        self.assertEqual(code, 3)   # 모니터링이 기대는 값. 상수가 바뀌면 깨져야 한다
+        self.assertIn("문제 VM 1대", err)
+        self.assertIn("총 3대", out)                       # 표는 먼저 다 나온다
+        _, _, _, code = self._main(_esxi_routes(), ["--tools"])
+        self.assertIsNone(code)                            # 옵션이 없으면 0
+
+    def test_fail_on_issues_healthy_is_zero(self) -> None:
+        routes = _esxi_routes(RetrievePropertiesEx=_rp_body(
+            _vm_obj("1", name="web", power="poweredOn", cpu="2", mem="4096",
+                    run="guestToolsRunning", ver="guestToolsCurrent")
+            + _vm_obj("2", name="off", power="poweredOff", cpu="1", mem="1")))
+        _, _, _, code = self._main(routes, ["--tools", "--fail-on-issues", "--json", "-"])
+        self.assertIsNone(code)
+
+    def test_fail_on_issues_without_tools_warns(self) -> None:
+        _, _, err, code = self._main(_esxi_routes(), ["--fail-on-issues"])
+        self.assertIsNone(code)
+        self.assertIn("--tools 없이", err)
+
+    def test_json_counts_issues(self) -> None:
+        _, out, _, _ = self._main(_esxi_routes(), ["--tools", "--json", "-"])
+        self.assertEqual(json.loads(out)["summary"]["issues"], 1)
+
     def test_invalid_login_message_and_no_logout(self) -> None:
         routes = _esxi_routes(Login=("fault", _fault("InvalidLogin", "Cannot complete login.")))
         fake, out, err, code = self._main(routes, [])
@@ -1262,6 +1692,34 @@ class TestMultiEnv(unittest.TestCase):
                                  ("bad.example.test", "x", "auto", None)])
         self.assertIn("3대 중 1대 실패", str(cm.exception.code))
         self.assertIn("vCenter  |  192.0.2.30=1  vc.example.test=1", out.getvalue())
+
+    def test_json_reports_failed_target(self) -> None:
+        def fake_collect(host, *a, **kw):
+            if host == "bad.example.test":
+                sys.exit("접속 실패: timed out")
+            return [{"vm_id": "vm-1", "name": "a", "power_state": "POWERED_ON", "health": "running"}]
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            argv = []
+            for name, host in (("ok.env", "vc.example.test"), ("bad.env", "bad.example.test")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(f"VCENTER_HOST={host}\nVCENTER_USER=u\nVCENTER_PASSWORD=Pw-{name}\n")
+                argv += ["--env", os.path.join(d, name)]
+            argv += ["--env", os.path.join(d, "missing.env")]
+            with mock.patch.object(vi, "_collect_one", side_effect=fake_collect), \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv, "--json", "-"]), \
+                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()), \
+                 self.assertRaises(SystemExit) as cm:
+                vi.main()
+        self.assertIn("3대 중 2대 실패", str(cm.exception.code))
+        doc = json.loads(out.getvalue())
+        self.assertEqual([(t["host"], t["ok"], t["vms"]) for t in doc["targets"]],
+                         [("vc.example.test", True, 1), ("bad.example.test", False, 0),
+                          (None, False, 0)])
+        self.assertIn("timed out", doc["targets"][1]["error"])
+        self.assertEqual(doc["vms"][0]["vcenter"], "vc.example.test")
+        self.assertNotIn("Pw-", out.getvalue())
 
 
 if __name__ == "__main__":

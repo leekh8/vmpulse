@@ -19,6 +19,9 @@ Python 표준 라이브러리(urllib, xml)만 쓴다. pip install이 필요 없�
     python vcenter_inventory.py --details        # 게스트 IP/호스트명까지 (Tools 필요, 느림)
     python vcenter_inventory.py --tools          # 켜진 VM의 VMware Tools 상태와 판정
     python vcenter_inventory.py --csv out.csv
+    python vcenter_inventory.py --json out.json  # '-' 면 표 대신 표준 출력
+    python vcenter_inventory.py --diff last.csv --csv last.csv   # 지난 결과와 비교 후 갱신
+    python vcenter_inventory.py --tools --fail-on-issues          # 문제 VM이 있으면 종료 코드 3
     python vcenter_inventory.py --env a.env --env b.env   # 여러 대
     python vcenter_inventory.py --show-cert      # 인증서 확인 후 종료(로그인 안 함)
 """
@@ -40,7 +43,9 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from typing import Any, NamedTuple
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterator, NamedTuple, TextIO
 from urllib import request, error
 from urllib.parse import quote
 from xml.parsers import expat
@@ -48,6 +53,10 @@ from xml.sax.saxutils import escape, quoteattr
 
 # 요청 하나가 응답 없이 기다리는 최대 시간(초). 없으면 멈춘 vCenter에서 영원히 대기한다.
 DEFAULT_TIMEOUT = 30
+
+# REST(JSON) 응답 하나의 최대 크기. VM 4000대 목록도 1 MiB 안팎이다. 넘으면 읽기를 멈춘다
+# (프록시나 고장 난 서버가 끝없는 본문을 보내도 메모리를 다 쓰지 않게).
+MAX_JSON_RESPONSE = 16 * 1024 * 1024
 
 # 호스트명, IPv4, [IPv6] + 선택 포트만 허용한다. '/', '@', '?', '#' 이 섞이면 URL 경로나
 # 접속 대상(userinfo@host)이 바뀌므로 설정 단계에서 막는다.
@@ -75,7 +84,25 @@ def read_env(path: str) -> dict[str, str]:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
             values[key] = value
+        if values.get("VCENTER_PASSWORD"):
+            _warn_if_shared(path, os.fstat(f.fileno()).st_mode)
     return values
+
+
+def _mode_is_shared(mode: int) -> bool:
+    """POSIX 권한에 그룹이나 다른 계정 비트가 하나라도 있으면 True (ssh 개인키 검사와 같은 기준)."""
+    return bool(mode & 0o077)
+
+
+def _warn_if_shared(path: str, mode: int) -> None:
+    """비밀번호가 든 설정 파일에 그룹, 다른 계정 권한이 있으면 경고만 한다(실행은 계속).
+
+    읽기뿐 아니라 쓰기도 본다. 남이 고칠 수 있으면 VCENTER_HOST를 바꿔 계정을 다른 곳으로 보낼 수
+    있기 때문이다. Windows의 권한 비트는 ACL을 반영하지 않으므로 POSIX에서만 본다.
+    """
+    if os.name == "posix" and _mode_is_shared(mode):
+        print(f"경고: {_printable(path)} 에 비밀번호가 있는데 그룹이나 다른 계정에 권한이 있습니다 "
+              f"(권한 {oct(mode & 0o777)}). chmod 600 을 권합니다.", file=sys.stderr)
 
 
 def load_env(path: str = ".env") -> None:
@@ -268,10 +295,15 @@ class _NoRedirect(request.HTTPRedirectHandler):
 
 
 def _open(req: request.Request, ctx: ssl.SSLContext, timeout: float = DEFAULT_TIMEOUT) -> Any:
-    """리다이렉트를 막고 타임아웃을 건 채로 요청을 보내고 JSON 본문을 반환한다(빈 본문은 None)."""
+    """리다이렉트를 막고 타임아웃을 건 채로 요청을 보내고 JSON 본문을 반환한다(빈 본문은 None).
+
+    본문이 ``MAX_JSON_RESPONSE``를 넘으면 ValueError(넘는 부분은 읽지 않는다).
+    """
     opener = request.build_opener(request.HTTPSHandler(context=ctx), _NoRedirect)
     with opener.open(req, timeout=timeout) as resp:
-        body = resp.read()
+        body = resp.read(MAX_JSON_RESPONSE + 1)
+    if len(body) > MAX_JSON_RESPONSE:
+        raise ValueError("REST 응답이 너무 큽니다")
     return json.loads(body.decode("utf-8")) if body else None
 
 
@@ -390,6 +422,21 @@ def assess_tools(power_state: str, run_state: str, version_status: str) -> str:
         return TOOLS_OUTDATED
     # version_status는 "알 때만" 오는 선택 필드다. Tools가 돌고 있으면 heartbeat 기준으로는 정상이다.
     return TOOLS_OK
+
+
+# 종료 코드: 0 정상, 1 설정, 접속 오류나 대상 실패, 2 인자 오류(argparse), 3 --fail-on-issues 에서 문제 VM.
+EXIT_ISSUES = 3
+_TOOLS_PROBLEMS = frozenset({TOOLS_NOT_INSTALLED, TOOLS_NOT_RUNNING, TOOLS_OUTDATED,
+                             TOOLS_UNSUPPORTED, TOOLS_UNKNOWN})
+
+
+def find_issues(records: list[dict]) -> list[dict]:
+    """조치가 필요한 VM. 전원 상태를 모름(health=unknown)이거나 Tools 판정이 OK, N/A가 아닌 것.
+
+    꺼진 VM(stopped)은 문제로 보지 않는다. Tools 판정은 ``--tools``로 돈 실행에만 있다.
+    """
+    return [r for r in records
+            if r.get("health") == "unknown" or r.get("tools_health") in _TOOLS_PROBLEMS]
 
 
 def _vm_path(vm_id: Any, suffix: str) -> str | None:
@@ -936,15 +983,21 @@ def soap_collect_vms(sess: SoapSession, sc: dict, details: bool,
     return records
 
 
-def summarize(records: list[dict], key: str = "health") -> str:
-    """``key`` 값별 개수 요약 문자열 (예: running=12  stopped=3). 빈 값은 세지 않는다."""
+def count_by(records: list[dict], key: str = "health") -> dict[str, int]:
+    """``key`` 값별 개수(키 정렬). 빈 값과 None은 세지 않는다."""
     counts: dict[str, int] = {}
     for r in records:
         value = r.get(key, "")
-        if value == "":
+        if value == "" or value is None:
             continue
+        value = str(value)
         counts[value] = counts.get(value, 0) + 1
-    return "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    return dict(sorted(counts.items()))
+
+
+def summarize(records: list[dict], key: str = "health") -> str:
+    """``key`` 값별 개수 요약 문자열 (예: running=12  stopped=3). 빈 값은 세지 않는다."""
+    return "  ".join(f"{k}={v}" for k, v in count_by(records, key).items())
 
 
 def print_table(records: list[dict], by_vcenter: bool = False) -> None:
@@ -958,13 +1011,21 @@ def print_table(records: list[dict], by_vcenter: bool = False) -> None:
     header = "  ".join(f"{t:<{w}}" for t, w in cols)
     print(header)
     print("-" * len(header))
-    for r in sorted(records, key=lambda x: (x.get("vcenter", ""), x["health"], x["name"])):
-        print("  ".join(f"{str(r.get(c, ''))[:w]:<{w}}" for c, w in cols))
+    # VM 이름, IP는 서버(와 게스트 OS)가 정한 값이다. ESC 같은 제어문자가 그대로 나가면 터미널
+    # 제어 시퀀스로 실행되므로 _printable을 거친다. 이름이 null이어도 정렬이 깨지지 않게 str로 비교한다.
+    for r in sorted(records, key=lambda x: (str(x.get("vcenter", "")), str(x.get("health", "")),
+                                            str(x.get("name", "")))):
+        print("  ".join(f"{_printable(_blank(r.get(c)), w):<{w}}" for c, w in cols))
     print(f"\n총 {len(records)}대  |  " + summarize(records))
     if by_vcenter:
         print("vCenter  |  " + summarize(records, "vcenter"))
     if with_tools:
         print("Tools  |  " + summarize(records, "tools_health"))
+
+
+def _blank(value: Any) -> Any:
+    """JSON null(None)을 빈 칸으로. 표와 CSV에 ``None``이 찍히지 않게 한다."""
+    return "" if value is None else value
 
 
 def csv_safe(value: Any) -> Any:
@@ -979,16 +1040,169 @@ def csv_safe(value: Any) -> Any:
     return value
 
 
+@contextmanager
+def _atomic_text(path: str, encoding: str = "utf-8") -> Iterator[TextIO]:
+    """같은 디렉터리의 임시 파일에 쓰고 끝나면 ``path``로 바꿔 넣는다.
+
+    중간에 실패하면 임시 파일을 지우고 기존 파일은 그대로 둔다(cron이 읽는 CSV가 반쯤 쓰인
+    채로 남지 않는다). 임시 파일은 ``mkstemp``가 만들어 POSIX에서 권한이 0600이다.
+    인벤토리에는 내부 IP와 호스트명이 들어 있어 같은 서버의 다른 계정이 읽지 못하게 한다.
+    ``path``가 심볼릭 링크면 링크를 따라가 쓰지 않고 링크 자리를 새 파일로 바꾼다.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".vmpulse-", suffix=".tmp", dir=directory)
+    try:
+        # 짝 없는 서로게이트(JSON의 "\ud800" 등)는 UTF-8로 못 쓴다. 파일이 반쯤 쓰이다 멈추지 않게
+        # 역슬래시 표기 그대로 남긴다.
+        with os.fdopen(fd, "w", newline="", encoding=encoding, errors="backslashreplace") as f:
+            yield f
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_csv(records: list[dict], path: str) -> None:
-    """엑셀에서 한글이 안 깨지도록 utf-8-sig로 저장한다. 문자열 셀은 ``csv_safe``를 거친다."""
+    """엑셀에서 한글이 안 깨지도록 utf-8-sig로 저장한다. 문자열 셀은 ``csv_safe``를 거친다.
+
+    열은 모든 레코드의 키를 처음 나온 순서대로 합친 것이다(레코드마다 키가 달라도 실패하지 않는다).
+    """
     if not records:
         return
-    # 짝 없는 서로게이트(JSON의 "\ud800" 등)는 UTF-8로 못 쓴다. 파일이 반쯤 쓰이다 멈추지 않게
-    # 역슬래시 표기 그대로 남긴다.
-    with open(path, "w", newline="", encoding="utf-8-sig", errors="backslashreplace") as f:
-        writer = csv.DictWriter(f, fieldnames=list(records[0].keys()))
+    fields = list(dict.fromkeys(k for r in records for k in r))
+    with _atomic_text(path, "utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, restval="")
         writer.writeheader()
-        writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in records)
+        writer.writerows({k: csv_safe(_blank(v)) for k, v in r.items()} for r in records)
+
+
+# 지난 CSV와 비교하는 칸. tools_health는 --tools 없이 돈 쪽이 빈칸이므로 양쪽 다 값이 있을 때만 본다.
+_DIFF_FIELDS = ("name", "power_state", "health", "cpu", "memory_mib", "tools_health")
+_DIFF_OPTIONAL = frozenset({"tools_health"})
+
+
+def _csv_cell(value: Any) -> str:
+    """``write_csv``가 이 값을 쓸 때의 문자열. 지난 CSV 값과 같은 표현으로 비교하려고 쓴다
+    (수식 이스케이프된 이름도 양쪽이 같은 모양이 된다)."""
+    v = csv_safe(_blank(value))
+    return v if isinstance(v, str) else str(v)
+
+
+def read_previous_csv(path: str) -> tuple[list[dict], bool]:
+    """이 도구가 쓴 CSV를 읽어 (행 목록, vcenter 열 유무)를 반환한다. vm_id 열이 없으면 ValueError."""
+    # csv 모듈의 칸 하나 기본 한도(128 KiB)보다 긴 값도 write_csv는 쓴다. 자기가 쓴 파일을
+    # 다시 못 읽지 않게 응답 한도만큼 올렸다가 되돌린다.
+    old_limit = csv.field_size_limit(MAX_JSON_RESPONSE)
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            fields = reader.fieldnames or []
+            if "vm_id" not in fields:
+                raise ValueError("vm_id 열이 없습니다(이 도구가 쓴 CSV가 아닙니다)")
+            rows = list(reader)
+    finally:
+        csv.field_size_limit(old_limit)
+    return rows, "vcenter" in fields
+
+
+def diff_inventory(prev_rows: list[dict], prev_has_vcenter: bool, records: list[dict],
+                   report_removed: bool = True, several_targets: bool = False) -> dict:
+    """지난 CSV 행과 이번 레코드를 (vcenter, vm_id)로 맞춰 추가, 삭제, 변경을 낸다.
+
+    vcenter 열이 한쪽에만 있으면(예전 판의 CSV) vm_id만으로 맞춘다. vm_id가 빈 행은 맞출 키가
+    없어 비교하지 않는다. ``report_removed=False``면 삭제 판정을 생략한다. 일부 대상이 실패한
+    실행에서는 그 대상의 VM이 전부 "삭제"로 보이기 때문이다.
+    """
+    use_vc = prev_has_vcenter and all("vcenter" in r for r in records)
+
+    def key(vc: str, vm_id: str) -> tuple[str, str]:
+        return (vc if use_vc else "", vm_id)
+
+    # 대상이 여러 대면 이번에 VM이 한 대에서만 모였어도(나머지 실패, 0대) 지난 CSV에는 다른
+    # 대상의 같은 vm_id가 섞여 있을 수 있다.
+    if not use_vc and (several_targets or len({_csv_cell(r.get("vcenter")) for r in records}) > 1):
+        # vm-1042 는 vCenter마다 따로 있다. vm_id만으로 맞추면 서로 덮어써 변경을 놓친다.
+        raise ValueError("vcenter 열이 없는 CSV와는 여러 대에서 모은 결과를 비교할 수 없습니다")
+    prev = {key(r.get("vcenter") or "", r.get("vm_id") or ""): r
+            for r in prev_rows if r.get("vm_id")}
+    cur = {key(_csv_cell(r.get("vcenter")), _csv_cell(r.get("vm_id"))): r
+           for r in records if _csv_cell(r.get("vm_id"))}
+    added, removed, changed = [], [], []
+    for k in sorted(cur.keys() - prev.keys()):
+        added.append({"vcenter": k[0], "vm_id": k[1], "name": _csv_cell(cur[k].get("name"))})
+    if report_removed:
+        for k in sorted(prev.keys() - cur.keys()):
+            removed.append({"vcenter": k[0], "vm_id": k[1], "name": prev[k].get("name") or ""})
+    for k in sorted(cur.keys() & prev.keys()):
+        for field in _DIFF_FIELDS:
+            before = prev[k].get(field) or ""
+            after = _csv_cell(cur[k].get(field))
+            if field in _DIFF_OPTIONAL and not (before and after):
+                continue
+            if before != after:
+                changed.append({"vcenter": k[0], "vm_id": k[1],
+                                "name": _csv_cell(cur[k].get("name")),
+                                "field": field, "before": before, "after": after})
+    return {"added": added, "removed": removed, "changed": changed,
+            "removed_skipped": not report_removed}
+
+
+def print_diff(diff: dict, prev_path: str) -> None:
+    """``diff_inventory`` 결과를 한 줄씩 출력한다. 서버 값은 ``_printable``을 거친다."""
+    def label(e: dict) -> str:
+        vc = f"[{_printable(e['vcenter'], 60)}] " if e["vcenter"] else ""
+        return f"{vc}{_printable(e['vm_id'], 40)}  {_printable(e['name'], 60)}"
+
+    changed_vms = len({(e["vcenter"], e["vm_id"]) for e in diff["changed"]})
+    print(f"\n지난 CSV 대비 ({_printable(prev_path)})  |  추가 {len(diff['added'])}대  "
+          f"삭제 {len(diff['removed'])}대  변경 {changed_vms}대({len(diff['changed'])}항목)")
+    for e in diff["added"]:
+        print(f"+ {label(e)}")
+    for e in diff["removed"]:
+        print(f"- {label(e)}")
+    for e in diff["changed"]:
+        print(f"~ {label(e)}  {e['field']}: {_printable(e['before'], 60)} -> "
+              f"{_printable(e['after'], 60)}")
+    if diff["removed_skipped"]:
+        print("(실패한 대상이 있어 삭제 판정은 생략했습니다)")
+
+
+JSON_SCHEMA_VERSION = 1
+
+
+def build_report(records: list[dict], targets: list[dict], diff: dict | None = None) -> dict:
+    """``--json`` 출력 문서. 자격증명은 넣지 않는다(대상은 설정 파일 경로와 호스트만).
+
+    targets: ``{"env", "host", "ok", "vms", "error"}`` 목록. 실패한 대상은 ``ok=false``와 오류 문구.
+    """
+    return {
+        "tool": "vmpulse",
+        "schema_version": JSON_SCHEMA_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "targets": targets,
+        "summary": {
+            "total": len(records),
+            "health": count_by(records, "health"),
+            "tools_health": count_by(records, "tools_health"),
+            "issues": len(find_issues(records)),
+        },
+        "vms": records,
+        **({"diff": diff} if diff is not None else {}),
+    }
+
+
+def dump_json(report: dict) -> str:
+    """ASCII만 쓰는 JSON 문자열. 제어문자, 짝 없는 서로게이트, 비 ASCII는 ``\\uXXXX``로 나가므로
+    콘솔 인코딩(cp949 등)에서 깨지거나 터미널 제어 시퀀스로 실행되지 않는다."""
+    return json.dumps(report, ensure_ascii=True, indent=2, default=str)
+
+
+def write_json(report: dict, path: str) -> None:
+    with _atomic_text(path) as f:
+        f.write(dump_json(report) + "\n")
 
 
 class Config(NamedTuple):
@@ -1085,6 +1299,15 @@ def main() -> None:
     parser.add_argument("--tools", action="store_true",
                         help="켜진 VM의 VMware Tools 실행, 버전 상태를 조회해 판정 (VM당 요청 1건)")
     parser.add_argument("--csv", metavar="PATH", help="결과를 CSV로도 저장")
+    parser.add_argument("--json", metavar="PATH",
+                        help="결과를 JSON으로 저장(대상별 성공 여부, 요약, VM 목록). "
+                             "'-' 면 표 대신 표준 출력으로 낸다")
+    parser.add_argument("--diff", metavar="PREV_CSV",
+                        help="지난번 --csv 결과와 비교해 추가, 삭제, 변경된 VM을 출력한다. "
+                             "파일이 없으면 비교만 건너뛴다(--csv 와 같은 경로를 줘도 된다)")
+    parser.add_argument("--fail-on-issues", action="store_true",
+                        help="문제 VM(전원 상태 unknown, Tools 판정이 OK/N/A 아님)이 있으면 종료 코드 3. "
+                             "cron, 모니터링용. Tools 판정은 --tools 가 있어야 한다")
     parser.add_argument("--env", metavar="PATH", action="append",
                         help="접속 정보 파일. vCenter가 여러 대면 대마다 파일을 만들어 여러 번 준다 "
                              "(예: --env vc1.env --env vc2.env). 없으면 .env 하나")
@@ -1098,35 +1321,97 @@ def main() -> None:
     if args.show_cert is not None:
         _show_certs(args.show_cert, env_files, multi)
         return
+    if args.csv and args.json and args.json != "-" and _same_path(args.csv, args.json):
+        parser.error("--csv 와 --json 은 다른 파일이어야 합니다")
+    if args.diff and args.json and args.json != "-" and _same_path(args.diff, args.json):
+        parser.error("--json 이 --diff 기준 CSV를 덮어쓰게 됩니다. 다른 파일을 주세요")
+    if args.fail_on_issues and not args.tools:
+        print("안내: --tools 없이 --fail-on-issues 를 쓰면 전원 상태(unknown)만 봅니다.",
+              file=sys.stderr)
+
+    # 지난 CSV는 접속 전에 읽는다. --csv 와 같은 경로여도 덮어쓰기 전 내용과 비교하고,
+    # 깨진 파일이면 vCenter에 붙기 전에 멈춘다.
+    previous = _load_previous(args.diff) if args.diff else None
 
     records: list[dict] = []
     failed: list[str] = []
+    targets: list[dict] = []
     for path in env_files:
+        host = None
         try:
             cfg = Config(*load_config(path, file_only=multi))
+            host = cfg.host
             got = _collect_one(cfg.host, cfg.user, cfg.password, cfg.insecure, cfg.cafile, args,
                                api=cfg.api, pin=cfg.cert_sha256)
         except SystemExit as e:
             if not multi:
                 raise
             # 한 대가 안 돼도 나머지는 돌린다. 실패는 끝에 모아 알리고 종료 코드 1로 끝낸다.
-            failed.append(f"{path}: {e.code}")
-            print(f"[실패] {path}: {e.code}", file=sys.stderr)
+            failed.append(f"{_printable(path)}: {e.code}")
+            targets.append({"env": path, "host": host, "ok": False, "vms": 0, "error": str(e.code)})
+            print(f"[실패] {_printable(path)}: {e.code}", file=sys.stderr)
             continue
+        targets.append({"env": path, "host": cfg.host, "ok": True, "vms": len(got), "error": None})
         records += [{"vcenter": cfg.host, **r} for r in got]
 
-    if multi:
-        print_table(records, by_vcenter=True)
-    else:
-        print_table(records)
+    diff = None
+    if previous is not None:
+        try:
+            diff = diff_inventory(*previous, records, report_removed=not failed,
+                                  several_targets=multi)
+        except ValueError as e:
+            print(f"--diff 생략: {e}", file=sys.stderr)
+    json_stdout = args.json == "-"
+    if not json_stdout:
+        print_table(records, by_vcenter=multi)
+        if diff is not None:
+            print_diff(diff, args.diff)
     if args.csv:
-        if records:
+        if failed and args.diff and _same_path(args.csv, args.diff):
+            # 실패한 대상의 VM이 빠진 결과로 기준 파일을 바꾸면 다음 비교에서 그 VM이 전부
+            # "추가"로 보이고, 장애 동안의 실제 삭제는 놓친다. 기준 파일은 그대로 둔다.
+            print(f"\nCSV 미저장: 실패한 대상이 있어 --diff 기준 파일 "
+                  f"{_printable(args.csv)} 을 덮어쓰지 않습니다.", file=sys.stderr)
+        elif records:
             write_csv(records, args.csv)
-            print(f"\nCSV 저장: {args.csv}", file=sys.stderr)
+            print(f"\nCSV 저장: {_printable(args.csv)}", file=sys.stderr)
         else:
             print("\nCSV 미저장: 수집된 VM이 없습니다.", file=sys.stderr)
+    if args.json:
+        report = build_report(records, targets, diff)
+        if json_stdout:
+            print(dump_json(report))
+        else:
+            write_json(report, args.json)
+            print(f"JSON 저장: {_printable(args.json)}", file=sys.stderr)
     if failed:
         sys.exit(f"vCenter {len(env_files)}대 중 {len(failed)}대 실패: " + " / ".join(failed))
+    issues = find_issues(records)
+    if args.fail_on_issues and issues:
+        print(f"문제 VM {len(issues)}대 (--fail-on-issues, 종료 코드 {EXIT_ISSUES})", file=sys.stderr)
+        sys.exit(EXIT_ISSUES)
+
+
+def _same_path(a: str, b: str) -> bool:
+    """두 경로가 같은 파일을 가리키는가. 아직 없는 파일도 절대 경로로 비교한다."""
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    # realpath: 아직 없는 파일이어도 상위 디렉터리의 심볼릭 링크는 풀어서 비교한다.
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _load_previous(path: str) -> tuple[list[dict], bool] | None:
+    """--diff 파일을 읽는다. 없으면 안내 후 None(첫 실행), 읽을 수 없으면 종료."""
+    if not os.path.exists(path):
+        print(f"--diff: {_printable(path)} 가 없어 비교를 건너뜁니다(첫 실행).", file=sys.stderr)
+        return None
+    try:
+        return read_previous_csv(path)
+    except (OSError, ValueError, csv.Error) as e:
+        sys.exit(f"--diff 파일을 읽지 못했습니다 ({_printable(path)}): {_printable(e)}")
 
 
 def _show_certs(host_arg: str, env_files: list[str], multi: bool) -> None:
@@ -1198,7 +1483,27 @@ def _collect_soap(host: str, user: str, password: str, ctx: ssl.SSLContext, sc: 
 def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: str | None,
                  args: argparse.Namespace, api: str = "auto",
                  pin: str | None = None) -> list[dict]:
-    """vCenter 또는 ESXi 한 대에 로그인해 VM 목록을 모으고 세션을 닫는다. 실패하면 SystemExit."""
+    """vCenter 또는 ESXi 한 대에 로그인해 VM 목록을 모으고 세션을 닫는다. 실패하면 SystemExit.
+
+    오류 문구에는 서버가 보낸 문자열(상태 줄, Fault 메시지)이 들어간다. 서버가 받은 비밀번호를
+    그대로 되돌려 보내도 터미널, 로그, JSON에 남지 않게 실패 문구에서 비밀번호를 가린다.
+    """
+    try:
+        return _collect_one_unredacted(host, user, password, insecure, cafile, args, api, pin)
+    except SystemExit as e:
+        if password and isinstance(e.code, str):
+            # 문구는 _printable을 거쳤다. 비밀번호에 제어문자가 있으면 그 모양으로도 찾는다.
+            masked = e.code
+            for form in {password, _printable(password, len(password))}:
+                masked = masked.replace(form, "***")
+            if masked != e.code:
+                raise SystemExit(masked) from None
+        raise
+
+
+def _collect_one_unredacted(host: str, user: str, password: str, insecure: bool,
+                            cafile: str | None, args: argparse.Namespace, api: str,
+                            pin: str | None) -> list[dict]:
     if pin:
         if insecure or cafile:
             print("안내: VCENTER_CERT_SHA256이 있으므로 VCENTER_INSECURE, VCENTER_CA_FILE 대신 "
@@ -1222,15 +1527,16 @@ def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: st
     except error.HTTPError as e:
         hint = ("인증 실패: 계정과 비밀번호 확인" if e.code == 401
                 else "URL/권한/스키마(/api vs /rest) 확인. 단독 ESXi면 VCENTER_API=soap")
-        sys.exit(f"API 오류 {e.code}: {e.reason} ({hint})")
+        # reason은 서버가 보낸 상태 줄이다. 제어문자를 지운 뒤 출력한다.
+        sys.exit(f"API 오류 {e.code}: {_printable(e.reason, 120)} ({hint})")
     except error.URLError as e:
-        sys.exit(f"접속 실패: {e.reason} (VCENTER_HOST/네트워크/인증서 확인)")
+        sys.exit(f"접속 실패: {_printable(e.reason)} (VCENTER_HOST/네트워크/인증서 확인)")
     except (OSError, http.client.HTTPException) as e:
         # 응답 읽기 중 타임아웃, 연결 끊김 등은 URLError로 감싸지지 않고 그대로 올라온다.
-        sys.exit(f"통신 오류: {type(e).__name__}: {e} (네트워크/타임아웃 확인)")
+        sys.exit(f"통신 오류: {type(e).__name__}: {_printable(e)} (네트워크/타임아웃 확인)")
     except ValueError as e:
         # JSONDecodeError, UnicodeDecodeError, XML 파싱 실패, 응답 형태 불일치 모두 ValueError 하위다.
-        sys.exit(f"응답을 해석하지 못했습니다: {e}. vCenter, ESXi가 아닌 "
+        sys.exit(f"응답을 해석하지 못했습니다: {_printable(e)}. vCenter, ESXi가 아닌 "
                  "프록시/로그인 페이지 응답일 수 있습니다 (VCENTER_HOST 확인).")
     return records
 
