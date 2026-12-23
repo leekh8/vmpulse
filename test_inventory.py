@@ -314,6 +314,17 @@ class TestRequests(_OpenerCase):
         self.assertEqual(vi.login("vcenter.example.com", "u", "p", self.ctx), "tok")
         self.assertEqual(fake.calls[0][2], vi.DEFAULT_TIMEOUT)
 
+    def test_oversized_json_response_is_refused(self) -> None:
+        self._patch({"/api/vcenter/vm": b"[" + b" " * 64 + b"]"})
+        with mock.patch.object(vi, "MAX_JSON_RESPONSE", 32), self.assertRaises(ValueError):
+            vi.collect_vms("vcenter.example.com", "tok", self.ctx, False)
+
+    def test_json_response_at_cap_is_read(self) -> None:
+        body = b"[]" + b" " * 30
+        self._patch({"/api/vcenter/vm": body})
+        with mock.patch.object(vi, "MAX_JSON_RESPONSE", len(body)):
+            self.assertEqual(vi.collect_vms("vcenter.example.com", "tok", self.ctx, False), [])
+
     def test_login_rejects_non_string_token(self) -> None:
         self._patch({"/api/session": b'{"value": "tok"}'})
         with self.assertRaises(ValueError):

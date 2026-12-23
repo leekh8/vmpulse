@@ -49,6 +49,10 @@ from xml.sax.saxutils import escape, quoteattr
 # 요청 하나가 응답 없이 기다리는 최대 시간(초). 없으면 멈춘 vCenter에서 영원히 대기한다.
 DEFAULT_TIMEOUT = 30
 
+# REST(JSON) 응답 하나의 최대 크기. VM 4000대 목록도 1 MiB 안팎이다. 넘으면 읽기를 멈춘다
+# (프록시나 고장 난 서버가 끝없는 본문을 보내도 메모리를 다 쓰지 않게).
+MAX_JSON_RESPONSE = 16 * 1024 * 1024
+
 # 호스트명, IPv4, [IPv6] + 선택 포트만 허용한다. '/', '@', '?', '#' 이 섞이면 URL 경로나
 # 접속 대상(userinfo@host)이 바뀌므로 설정 단계에서 막는다.
 _HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
@@ -268,10 +272,15 @@ class _NoRedirect(request.HTTPRedirectHandler):
 
 
 def _open(req: request.Request, ctx: ssl.SSLContext, timeout: float = DEFAULT_TIMEOUT) -> Any:
-    """리다이렉트를 막고 타임아웃을 건 채로 요청을 보내고 JSON 본문을 반환한다(빈 본문은 None)."""
+    """리다이렉트를 막고 타임아웃을 건 채로 요청을 보내고 JSON 본문을 반환한다(빈 본문은 None).
+
+    본문이 ``MAX_JSON_RESPONSE``를 넘으면 ValueError(넘는 부분은 읽지 않는다).
+    """
     opener = request.build_opener(request.HTTPSHandler(context=ctx), _NoRedirect)
     with opener.open(req, timeout=timeout) as resp:
-        body = resp.read()
+        body = resp.read(MAX_JSON_RESPONSE + 1)
+    if len(body) > MAX_JSON_RESPONSE:
+        raise ValueError("REST 응답이 너무 큽니다")
     return json.loads(body.decode("utf-8")) if body else None
 
 
