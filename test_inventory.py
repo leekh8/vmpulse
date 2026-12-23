@@ -218,6 +218,38 @@ class TestDiffInventory(unittest.TestCase):
         self.assertIn("+ [vc.example.test] vm-9  a?[2J", out.getvalue())
 
 
+class TestFindIssues(unittest.TestCase):
+    def test_issue_rules(self) -> None:
+        recs = [
+            {"health": "running", "tools_health": "OK"},
+            {"health": "stopped", "tools_health": "N/A"},
+            {"health": "running", "tools_health": ""},
+            {"health": "unknown", "tools_health": ""},
+            {"health": "running", "tools_health": "TOOLS_OUTDATED"},
+            {"health": "running", "tools_health": "UNKNOWN"},
+        ]
+        self.assertEqual(vi.find_issues(recs), recs[3:])
+
+    def test_target_failure_beats_issue_exit_code(self) -> None:
+        def fake_collect(host, *a, **kw):
+            if host == "bad.example.test":
+                sys.exit("접속 실패")
+            return [{"vm_id": "vm-1", "name": "a", "health": "unknown", "tools_health": ""}]
+
+        with tempfile.TemporaryDirectory() as d:
+            argv = []
+            for name, host in (("ok.env", "vc.example.test"), ("bad.env", "bad.example.test")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(f"VCENTER_HOST={host}\nVCENTER_USER=u\nVCENTER_PASSWORD=p\n")
+                argv += ["--env", os.path.join(d, name)]
+            with mock.patch.object(vi, "_collect_one", side_effect=fake_collect), \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv, "--fail-on-issues"]), \
+                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()), \
+                 self.assertRaises(SystemExit) as cm:
+                vi.main()
+        self.assertIn("1대 실패", str(cm.exception.code))   # 문자열 = 종료 코드 1
+
+
 class TestLoadEnv(unittest.TestCase):
     def test_parses_and_skips_comments_and_blanks(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -1224,6 +1256,32 @@ class TestMainEsxi(_SoapCase):
             fake, _, _, code = self._main(_esxi_routes(), ["--diff", path])
         self.assertIn("vm_id", str(code))
         self.assertEqual(fake.calls, [])
+
+    def test_fail_on_issues_exit_code(self) -> None:
+        # 기본 경로에는 TOOLS_NOT_INSTALLED VM이 하나 있다.
+        _, out, err, code = self._main(_esxi_routes(), ["--tools", "--fail-on-issues"])
+        self.assertEqual(code, vi.EXIT_ISSUES)
+        self.assertIn("문제 VM 1대", err)
+        self.assertIn("총 3대", out)                       # 표는 먼저 다 나온다
+        _, _, _, code = self._main(_esxi_routes(), ["--tools"])
+        self.assertIsNone(code)                            # 옵션이 없으면 0
+
+    def test_fail_on_issues_healthy_is_zero(self) -> None:
+        routes = _esxi_routes(RetrievePropertiesEx=_rp_body(
+            _vm_obj("1", name="web", power="poweredOn", cpu="2", mem="4096",
+                    run="guestToolsRunning", ver="guestToolsCurrent")
+            + _vm_obj("2", name="off", power="poweredOff", cpu="1", mem="1")))
+        _, _, _, code = self._main(routes, ["--tools", "--fail-on-issues", "--json", "-"])
+        self.assertIsNone(code)
+
+    def test_fail_on_issues_without_tools_warns(self) -> None:
+        _, _, err, code = self._main(_esxi_routes(), ["--fail-on-issues"])
+        self.assertIsNone(code)
+        self.assertIn("--tools 없이", err)
+
+    def test_json_counts_issues(self) -> None:
+        _, out, _, _ = self._main(_esxi_routes(), ["--tools", "--json", "-"])
+        self.assertEqual(json.loads(out)["summary"]["issues"], 1)
 
     def test_invalid_login_message_and_no_logout(self) -> None:
         routes = _esxi_routes(Login=("fault", _fault("InvalidLogin", "Cannot complete login.")))

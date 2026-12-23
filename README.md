@@ -31,6 +31,7 @@ python vcenter_inventory.py --tools     # also check VMware Tools on powered-on 
 python vcenter_inventory.py --csv out.csv
 python vcenter_inventory.py --json out.json                # or --json - for stdout instead of the table
 python vcenter_inventory.py --diff last.csv --csv last.csv # what changed since the last run, then update it
+python vcenter_inventory.py --tools --fail-on-issues       # exit 3 if any VM needs attention (cron, monitoring)
 python vcenter_inventory.py --env vc1.env --env esxi1.env   # several targets in one table
 python vcenter_inventory.py --show-cert                     # print the server certificate, no login
 ```
@@ -164,6 +165,21 @@ variables are not mixed in), a `vcenter` column is added and a per-host count li
 is printed. A target that fails is reported and skipped; the others still run, and
 the exit code is 1.
 
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Inventory collected. With `--fail-on-issues`, also no VM needs attention |
+| `1` | Configuration, connection, TLS or API error, or at least one `--env` target failed |
+| `2` | Invalid command-line arguments (argparse) |
+| `3` | `--fail-on-issues` and at least one VM needs attention |
+
+A VM needs attention when its power state is unknown (`health=unknown`) or, with
+`--tools`, its `tools_health` is anything other than `OK` or `N/A`. Powered-off VMs are
+not issues. Without `--tools` only the power state is checked (a note is printed). A
+target failure (`1`) takes precedence over issues (`3`). The table, CSV and JSON are
+written before the exit code is set, and `--json` always carries `summary.issues`.
+
 ## What changed since the last run
 
 `--diff PREV.csv` compares this run with a CSV written earlier by `--csv` and prints the
@@ -202,7 +218,7 @@ into `jq` or a monitoring agent.
   "targets": [
     {"env": "vc1.env", "host": "192.0.2.10", "ok": true, "vms": 3, "error": null}
   ],
-  "summary": {"total": 3, "health": {"running": 2, "stopped": 1}, "tools_health": {}},
+  "summary": {"total": 3, "health": {"running": 2, "stopped": 1}, "tools_health": {}, "issues": 0},
   "vms": [{"vcenter": "192.0.2.10", "vm_id": "vm-1042", "name": "db-prod-01", "...": "..."}]
 }
 ```
@@ -248,6 +264,7 @@ particular environment is hard-coded; see `.env.example`.
 - [x] Stage 2: VMware Tools health (run state + version status)
 - [x] Standalone ESXi through vim25 SOAP, certificate pinning, several targets per run
 - [ ] Stage 3: Google Sheets upsert (manual columns preserved, missing VMs flagged not deleted)
+- [x] Output for scheduled runs: `--json`, `--diff`, exit code `3` with `--fail-on-issues`
 - [ ] Stage 4: scheduled run (Task Scheduler / cron)
 
 ## License

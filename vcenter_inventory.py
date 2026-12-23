@@ -21,6 +21,7 @@ Python 표준 라이브러리(urllib, xml)만 쓴다. pip install이 필요 없�
     python vcenter_inventory.py --csv out.csv
     python vcenter_inventory.py --json out.json  # '-' 면 표 대신 표준 출력
     python vcenter_inventory.py --diff last.csv --csv last.csv   # 지난 결과와 비교 후 갱신
+    python vcenter_inventory.py --tools --fail-on-issues          # 문제 VM이 있으면 종료 코드 3
     python vcenter_inventory.py --env a.env --env b.env   # 여러 대
     python vcenter_inventory.py --show-cert      # 인증서 확인 후 종료(로그인 안 함)
 """
@@ -420,6 +421,21 @@ def assess_tools(power_state: str, run_state: str, version_status: str) -> str:
         return TOOLS_OUTDATED
     # version_status는 "알 때만" 오는 선택 필드다. Tools가 돌고 있으면 heartbeat 기준으로는 정상이다.
     return TOOLS_OK
+
+
+# 종료 코드: 0 정상, 1 설정, 접속 오류나 대상 실패, 2 인자 오류(argparse), 3 --fail-on-issues 에서 문제 VM.
+EXIT_ISSUES = 3
+_TOOLS_PROBLEMS = frozenset({TOOLS_NOT_INSTALLED, TOOLS_NOT_RUNNING, TOOLS_OUTDATED,
+                             TOOLS_UNSUPPORTED, TOOLS_UNKNOWN})
+
+
+def find_issues(records: list[dict]) -> list[dict]:
+    """조치가 필요한 VM. 전원 상태를 모름(health=unknown)이거나 Tools 판정이 OK, N/A가 아닌 것.
+
+    꺼진 VM(stopped)은 문제로 보지 않는다. Tools 판정은 ``--tools``로 돈 실행에만 있다.
+    """
+    return [r for r in records
+            if r.get("health") == "unknown" or r.get("tools_health") in _TOOLS_PROBLEMS]
 
 
 def _vm_path(vm_id: Any, suffix: str) -> str | None:
@@ -1158,6 +1174,7 @@ def build_report(records: list[dict], targets: list[dict], diff: dict | None = N
             "total": len(records),
             "health": count_by(records, "health"),
             "tools_health": count_by(records, "tools_health"),
+            "issues": len(find_issues(records)),
         },
         "vms": records,
         **({"diff": diff} if diff is not None else {}),
@@ -1275,6 +1292,9 @@ def main() -> None:
     parser.add_argument("--diff", metavar="PREV_CSV",
                         help="지난번 --csv 결과와 비교해 추가, 삭제, 변경된 VM을 출력한다. "
                              "파일이 없으면 비교만 건너뛴다(--csv 와 같은 경로를 줘도 된다)")
+    parser.add_argument("--fail-on-issues", action="store_true",
+                        help="문제 VM(전원 상태 unknown, Tools 판정이 OK/N/A 아님)이 있으면 종료 코드 3. "
+                             "cron, 모니터링용. Tools 판정은 --tools 가 있어야 한다")
     parser.add_argument("--env", metavar="PATH", action="append",
                         help="접속 정보 파일. vCenter가 여러 대면 대마다 파일을 만들어 여러 번 준다 "
                              "(예: --env vc1.env --env vc2.env). 없으면 .env 하나")
@@ -1288,6 +1308,9 @@ def main() -> None:
     if args.show_cert is not None:
         _show_certs(args.show_cert, env_files, multi)
         return
+    if args.fail_on_issues and not args.tools:
+        print("안내: --tools 없이 --fail-on-issues 를 쓰면 전원 상태(unknown)만 봅니다.",
+              file=sys.stderr)
 
     # 지난 CSV는 접속 전에 읽는다. --csv 와 같은 경로여도 덮어쓰기 전 내용과 비교하고,
     # 깨진 파일이면 vCenter에 붙기 전에 멈춘다.
@@ -1337,6 +1360,10 @@ def main() -> None:
             print(f"JSON 저장: {args.json}", file=sys.stderr)
     if failed:
         sys.exit(f"vCenter {len(env_files)}대 중 {len(failed)}대 실패: " + " / ".join(failed))
+    issues = find_issues(records)
+    if args.fail_on_issues and issues:
+        print(f"문제 VM {len(issues)}대 (--fail-on-issues, 종료 코드 {EXIT_ISSUES})", file=sys.stderr)
+        sys.exit(EXIT_ISSUES)
 
 
 def _load_previous(path: str) -> tuple[list[dict], bool] | None:
