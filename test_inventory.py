@@ -1089,6 +1089,37 @@ class TestMainEsxi(_SoapCase):
             self.assertNotIn("S3cr3t!pw", text)
             self.assertNotIn("5232c0ffee", text)
 
+    def test_json_file_has_targets_summary_and_vms(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.json")
+            _, out, err, code = self._main(_esxi_routes(), ["--tools", "--json", path])
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+        self.assertIsNone(code)
+        self.assertIn("총 3대", out)          # 파일로 낼 때는 표도 그대로 나온다
+        doc = json.loads(raw)
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(doc["targets"], [{"env": ".env", "host": "esxi.example.test", "ok": True,
+                                           "vms": 3, "error": None}])
+        self.assertEqual(doc["summary"]["total"], 3)
+        self.assertEqual(doc["summary"]["tools_health"],
+                         {"N/A": 1, "OK": 1, "TOOLS_NOT_INSTALLED": 1})
+        self.assertEqual(sorted(v["vm_id"] for v in doc["vms"]), ["1", "2", "3"])
+        # JSON은 수식 이스케이프를 하지 않는다(스프레드시트 형식이 아니다).
+        self.assertIn("=cmd()", [v["name"] for v in doc["vms"]])
+        self.assertNotIn("S3cr3t!pw", raw + out + err)
+        self.assertNotIn("5232c0ffee", raw)
+
+    def test_json_stdout_replaces_table_and_is_ascii(self) -> None:
+        routes = _esxi_routes(RetrievePropertiesEx=_rp_body(
+            _vm_obj("1", name="\uac00\x9b2J", power="poweredOn", cpu="1", mem="1")))
+        _, out, err, code = self._main(routes, ["--json", "-"])
+        self.assertIsNone(code)
+        self.assertNotIn("총 ", out)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x9b", out)    # C1 CSI. XML 1.0이 실어 나를 수 있는 제어문자
+        self.assertEqual(json.loads(out)["vms"][0]["name"], "\uac00\x9b2J")
+
     def test_invalid_login_message_and_no_logout(self) -> None:
         routes = _esxi_routes(Login=("fault", _fault("InvalidLogin", "Cannot complete login.")))
         fake, out, err, code = self._main(routes, [])
@@ -1393,6 +1424,34 @@ class TestMultiEnv(unittest.TestCase):
                                  ("bad.example.test", "x", "auto", None)])
         self.assertIn("3대 중 1대 실패", str(cm.exception.code))
         self.assertIn("vCenter  |  192.0.2.30=1  vc.example.test=1", out.getvalue())
+
+    def test_json_reports_failed_target(self) -> None:
+        def fake_collect(host, *a, **kw):
+            if host == "bad.example.test":
+                sys.exit("접속 실패: timed out")
+            return [{"vm_id": "vm-1", "name": "a", "power_state": "POWERED_ON", "health": "running"}]
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            argv = []
+            for name, host in (("ok.env", "vc.example.test"), ("bad.env", "bad.example.test")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(f"VCENTER_HOST={host}\nVCENTER_USER=u\nVCENTER_PASSWORD=Pw-{name}\n")
+                argv += ["--env", os.path.join(d, name)]
+            argv += ["--env", os.path.join(d, "missing.env")]
+            with mock.patch.object(vi, "_collect_one", side_effect=fake_collect), \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv, "--json", "-"]), \
+                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()), \
+                 self.assertRaises(SystemExit) as cm:
+                vi.main()
+        self.assertIn("3대 중 2대 실패", str(cm.exception.code))
+        doc = json.loads(out.getvalue())
+        self.assertEqual([(t["host"], t["ok"], t["vms"]) for t in doc["targets"]],
+                         [("vc.example.test", True, 1), ("bad.example.test", False, 0),
+                          (None, False, 0)])
+        self.assertIn("timed out", doc["targets"][1]["error"])
+        self.assertEqual(doc["vms"][0]["vcenter"], "vc.example.test")
+        self.assertNotIn("Pw-", out.getvalue())
 
 
 if __name__ == "__main__":

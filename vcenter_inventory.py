@@ -19,6 +19,7 @@ Python 표준 라이브러리(urllib, xml)만 쓴다. pip install이 필요 없�
     python vcenter_inventory.py --details        # 게스트 IP/호스트명까지 (Tools 필요, 느림)
     python vcenter_inventory.py --tools          # 켜진 VM의 VMware Tools 상태와 판정
     python vcenter_inventory.py --csv out.csv
+    python vcenter_inventory.py --json out.json  # '-' 면 표 대신 표준 출력
     python vcenter_inventory.py --env a.env --env b.env   # 여러 대
     python vcenter_inventory.py --show-cert      # 인증서 확인 후 종료(로그인 안 함)
 """
@@ -41,6 +42,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Any, Iterator, NamedTuple, TextIO
 from urllib import request, error
 from urllib.parse import quote
@@ -963,15 +965,21 @@ def soap_collect_vms(sess: SoapSession, sc: dict, details: bool,
     return records
 
 
-def summarize(records: list[dict], key: str = "health") -> str:
-    """``key`` 값별 개수 요약 문자열 (예: running=12  stopped=3). 빈 값은 세지 않는다."""
+def count_by(records: list[dict], key: str = "health") -> dict[str, int]:
+    """``key`` 값별 개수(키 정렬). 빈 값과 None은 세지 않는다."""
     counts: dict[str, int] = {}
     for r in records:
         value = r.get(key, "")
-        if value == "":
+        if value == "" or value is None:
             continue
+        value = str(value)
         counts[value] = counts.get(value, 0) + 1
-    return "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    return dict(sorted(counts.items()))
+
+
+def summarize(records: list[dict], key: str = "health") -> str:
+    """``key`` 값별 개수 요약 문자열 (예: running=12  stopped=3). 빈 값은 세지 않는다."""
+    return "  ".join(f"{k}={v}" for k, v in count_by(records, key).items())
 
 
 def print_table(records: list[dict], by_vcenter: bool = False) -> None:
@@ -1051,6 +1059,39 @@ def write_csv(records: list[dict], path: str) -> None:
         writer = csv.DictWriter(f, fieldnames=fields, restval="")
         writer.writeheader()
         writer.writerows({k: csv_safe(_blank(v)) for k, v in r.items()} for r in records)
+
+
+JSON_SCHEMA_VERSION = 1
+
+
+def build_report(records: list[dict], targets: list[dict]) -> dict:
+    """``--json`` 출력 문서. 자격증명은 넣지 않는다(대상은 설정 파일 경로와 호스트만).
+
+    targets: ``{"env", "host", "ok", "vms", "error"}`` 목록. 실패한 대상은 ``ok=false``와 오류 문구.
+    """
+    return {
+        "tool": "vmpulse",
+        "schema_version": JSON_SCHEMA_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "targets": targets,
+        "summary": {
+            "total": len(records),
+            "health": count_by(records, "health"),
+            "tools_health": count_by(records, "tools_health"),
+        },
+        "vms": records,
+    }
+
+
+def dump_json(report: dict) -> str:
+    """ASCII만 쓰는 JSON 문자열. 제어문자, 짝 없는 서로게이트, 비 ASCII는 ``\\uXXXX``로 나가므로
+    콘솔 인코딩(cp949 등)에서 깨지거나 터미널 제어 시퀀스로 실행되지 않는다."""
+    return json.dumps(report, ensure_ascii=True, indent=2, default=str)
+
+
+def write_json(report: dict, path: str) -> None:
+    with _atomic_text(path) as f:
+        f.write(dump_json(report) + "\n")
 
 
 class Config(NamedTuple):
@@ -1147,6 +1188,9 @@ def main() -> None:
     parser.add_argument("--tools", action="store_true",
                         help="켜진 VM의 VMware Tools 실행, 버전 상태를 조회해 판정 (VM당 요청 1건)")
     parser.add_argument("--csv", metavar="PATH", help="결과를 CSV로도 저장")
+    parser.add_argument("--json", metavar="PATH",
+                        help="결과를 JSON으로 저장(대상별 성공 여부, 요약, VM 목록). "
+                             "'-' 면 표 대신 표준 출력으로 낸다")
     parser.add_argument("--env", metavar="PATH", action="append",
                         help="접속 정보 파일. vCenter가 여러 대면 대마다 파일을 만들어 여러 번 준다 "
                              "(예: --env vc1.env --env vc2.env). 없으면 .env 하나")
@@ -1163,9 +1207,12 @@ def main() -> None:
 
     records: list[dict] = []
     failed: list[str] = []
+    targets: list[dict] = []
     for path in env_files:
+        host = None
         try:
             cfg = Config(*load_config(path, file_only=multi))
+            host = cfg.host
             got = _collect_one(cfg.host, cfg.user, cfg.password, cfg.insecure, cfg.cafile, args,
                                api=cfg.api, pin=cfg.cert_sha256)
         except SystemExit as e:
@@ -1173,20 +1220,28 @@ def main() -> None:
                 raise
             # 한 대가 안 돼도 나머지는 돌린다. 실패는 끝에 모아 알리고 종료 코드 1로 끝낸다.
             failed.append(f"{path}: {e.code}")
+            targets.append({"env": path, "host": host, "ok": False, "vms": 0, "error": str(e.code)})
             print(f"[실패] {path}: {e.code}", file=sys.stderr)
             continue
+        targets.append({"env": path, "host": cfg.host, "ok": True, "vms": len(got), "error": None})
         records += [{"vcenter": cfg.host, **r} for r in got]
 
-    if multi:
-        print_table(records, by_vcenter=True)
-    else:
-        print_table(records)
+    json_stdout = args.json == "-"
+    if not json_stdout:
+        print_table(records, by_vcenter=multi)
     if args.csv:
         if records:
             write_csv(records, args.csv)
             print(f"\nCSV 저장: {args.csv}", file=sys.stderr)
         else:
             print("\nCSV 미저장: 수집된 VM이 없습니다.", file=sys.stderr)
+    if args.json:
+        report = build_report(records, targets)
+        if json_stdout:
+            print(dump_json(report))
+        else:
+            write_json(report, args.json)
+            print(f"JSON 저장: {args.json}", file=sys.stderr)
     if failed:
         sys.exit(f"vCenter {len(env_files)}대 중 {len(failed)}대 실패: " + " / ".join(failed))
 

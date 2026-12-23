@@ -29,6 +29,7 @@ python vcenter_inventory.py             # VM list + power state
 python vcenter_inventory.py --details   # also resolve guest IP/hostname (needs VMware Tools)
 python vcenter_inventory.py --tools     # also check VMware Tools on powered-on VMs
 python vcenter_inventory.py --csv out.csv
+python vcenter_inventory.py --json out.json                # or --json - for stdout instead of the table
 python vcenter_inventory.py --env vc1.env --env esxi1.env   # several targets in one table
 python vcenter_inventory.py --show-cert                     # print the server certificate, no login
 ```
@@ -161,6 +162,33 @@ With more than one `--env`, each file is read on its own (shell environment
 variables are not mixed in), a `vcenter` column is added and a per-host count line
 is printed. A target that fails is reported and skipped; the others still run, and
 the exit code is 1.
+
+## JSON output
+
+`--json PATH` writes a machine-readable report next to the table; `--json -` prints
+it to stdout instead of the table (status lines still go to stderr), so it can be piped
+into `jq` or a monitoring agent.
+
+```json
+{
+  "tool": "vmpulse",
+  "schema_version": 1,
+  "generated_at": "2026-12-23T01:00:00+00:00",
+  "targets": [
+    {"env": "vc1.env", "host": "192.0.2.10", "ok": true, "vms": 3, "error": null}
+  ],
+  "summary": {"total": 3, "health": {"running": 2, "stopped": 1}, "tools_health": {}},
+  "vms": [{"vcenter": "192.0.2.10", "vm_id": "vm-1042", "name": "db-prod-01", "...": "..."}]
+}
+```
+
+- `vms` has the same keys as the CSV columns. Values are not formula-escaped (JSON is not
+  opened by a spreadsheet).
+- With several `--env` files, a failed target is listed with `"ok": false` and its error,
+  and the run still exits 1. With a single target, a failure exits 1 before any JSON is written.
+- The output is ASCII only: non-ASCII and control characters are written as `\uXXXX`, so
+  it is safe on any console code page and cannot carry terminal escape sequences.
+- No credentials are included; a target is identified by its settings file path and host.
 
 ## Configuration
 
