@@ -195,7 +195,7 @@ VMs that were added, removed or changed:
 
 - VMs are matched on `(vcenter, vm_id)`, so the same `vm-1042` on two vCenters stays two
   VMs. A CSV from an older version without the `vcenter` column is matched on `vm_id` alone;
-  that is refused (with a note, the run continues) when the current run covers several hosts.
+  that is refused (with a note, the run continues) when the run has several `--env` targets.
   Added and removed count VMs; changed counts VMs, with the number of changed columns in brackets.
 - Compared columns: `name`, `power_state`, `health`, `cpu`, `memory_mib`, and `tools_health`
   when both runs have it (a run without `--tools` leaves it empty and is not reported as a change).
@@ -236,7 +236,7 @@ into `jq` or a monitoring agent.
 - The output is ASCII only: non-ASCII and control characters are written as `\uXXXX`, so
   it is safe on any console code page and cannot carry terminal escape sequences.
 - No credentials are included; a target is identified by its settings file path and host.
-  `--csv` and `--json` must name different files.
+  `--json` must not name the `--csv` file or the `--diff` baseline.
 
 ## Configuration
 

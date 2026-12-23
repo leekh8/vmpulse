@@ -1109,7 +1109,7 @@ def read_previous_csv(path: str) -> tuple[list[dict], bool]:
 
 
 def diff_inventory(prev_rows: list[dict], prev_has_vcenter: bool, records: list[dict],
-                   report_removed: bool = True) -> dict:
+                   report_removed: bool = True, several_targets: bool = False) -> dict:
     """지난 CSV 행과 이번 레코드를 (vcenter, vm_id)로 맞춰 추가, 삭제, 변경을 낸다.
 
     vcenter 열이 한쪽에만 있으면(예전 판의 CSV) vm_id만으로 맞춘다. vm_id가 빈 행은 맞출 키가
@@ -1121,7 +1121,9 @@ def diff_inventory(prev_rows: list[dict], prev_has_vcenter: bool, records: list[
     def key(vc: str, vm_id: str) -> tuple[str, str]:
         return (vc if use_vc else "", vm_id)
 
-    if not use_vc and len({_csv_cell(r.get("vcenter")) for r in records}) > 1:
+    # 대상이 여러 대면 이번에 VM이 한 대에서만 모였어도(나머지 실패, 0대) 지난 CSV에는 다른
+    # 대상의 같은 vm_id가 섞여 있을 수 있다.
+    if not use_vc and (several_targets or len({_csv_cell(r.get("vcenter")) for r in records}) > 1):
         # vm-1042 는 vCenter마다 따로 있다. vm_id만으로 맞추면 서로 덮어써 변경을 놓친다.
         raise ValueError("vcenter 열이 없는 CSV와는 여러 대에서 모은 결과를 비교할 수 없습니다")
     prev = {key(r.get("vcenter") or "", r.get("vm_id") or ""): r
@@ -1321,6 +1323,8 @@ def main() -> None:
         return
     if args.csv and args.json and args.json != "-" and _same_path(args.csv, args.json):
         parser.error("--csv 와 --json 은 다른 파일이어야 합니다")
+    if args.diff and args.json and args.json != "-" and _same_path(args.diff, args.json):
+        parser.error("--json 이 --diff 기준 CSV를 덮어쓰게 됩니다. 다른 파일을 주세요")
     if args.fail_on_issues and not args.tools:
         print("안내: --tools 없이 --fail-on-issues 를 쓰면 전원 상태(unknown)만 봅니다.",
               file=sys.stderr)
@@ -1353,7 +1357,8 @@ def main() -> None:
     diff = None
     if previous is not None:
         try:
-            diff = diff_inventory(*previous, records, report_removed=not failed)
+            diff = diff_inventory(*previous, records, report_removed=not failed,
+                                  several_targets=multi)
         except ValueError as e:
             print(f"--diff 생략: {e}", file=sys.stderr)
     json_stdout = args.json == "-"
@@ -1394,7 +1399,8 @@ def _same_path(a: str, b: str) -> bool:
             return os.path.samefile(a, b)
     except OSError:
         pass
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    # realpath: 아직 없는 파일이어도 상위 디렉터리의 심볼릭 링크는 풀어서 비교한다.
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def _load_previous(path: str) -> tuple[list[dict], bool] | None:
@@ -1485,8 +1491,13 @@ def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: st
     try:
         return _collect_one_unredacted(host, user, password, insecure, cafile, args, api, pin)
     except SystemExit as e:
-        if password and isinstance(e.code, str) and password in e.code:
-            raise SystemExit(e.code.replace(password, "***")) from None
+        if password and isinstance(e.code, str):
+            # 문구는 _printable을 거쳤다. 비밀번호에 제어문자가 있으면 그 모양으로도 찾는다.
+            masked = e.code
+            for form in {password, _printable(password, len(password))}:
+                masked = masked.replace(form, "***")
+            if masked != e.code:
+                raise SystemExit(masked) from None
         raise
 
 

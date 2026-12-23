@@ -123,6 +123,17 @@ class TestTerminalOutputSanitized(unittest.TestCase):
         self.assertNotIn("S3cr3t!pw", str(cm.exception.code))
         self.assertIn("pass ***", str(cm.exception.code))
 
+    def test_password_with_control_char_is_masked(self) -> None:
+        err = error.HTTPError("https://vcenter.example.com/api/session", 400,
+                              "pass Ab\tcd-9", None, None)
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=err), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "Ab\tcd-9", False, None, args, api="rest")
+        self.assertNotIn("cd-9", str(cm.exception.code))
+        self.assertIn("pass ***", str(cm.exception.code))
+
     def test_transport_error_text_is_sanitized(self) -> None:
         args = argparse.Namespace(details=False, tools=False)
         with mock.patch.object(vi, "login", side_effect=ValueError("bad\x1b[2Jbody")), \
@@ -205,6 +216,11 @@ class TestDiffInventory(unittest.TestCase):
         prev = [{k: v for k, v in self.PREV[0].items() if k != "vcenter"}]
         with self.assertRaises(ValueError):
             vi.diff_inventory(prev, False, [self._cur(), self._cur(vcenter="vc2.example.test")])
+
+    def test_old_csv_refused_when_several_targets_even_if_one_answered(self) -> None:
+        prev = [{k: v for k, v in self.PREV[0].items() if k != "vcenter"}]
+        with self.assertRaises(ValueError):
+            vi.diff_inventory(prev, False, [self._cur()], several_targets=True)
 
     def test_reads_back_long_fields(self) -> None:
         long_name = "n" * 200_000   # csv 모듈 기본 칸 한도(131072)보다 길다
@@ -1313,6 +1329,21 @@ class TestMainEsxi(_SoapCase):
             fake, _, err, code = self._main(_esxi_routes(), ["--csv", path, "--json", path])
         self.assertEqual(code, 2)
         self.assertEqual(fake.calls, [])
+
+    def test_json_over_diff_baseline_is_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "last.csv")
+            fake, _, _, code = self._main(_esxi_routes(), ["--diff", path, "--json", path])
+        self.assertEqual(code, 2)
+        self.assertEqual(fake.calls, [])
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name == "posix", "POSIX 심볼릭 링크")
+    def test_same_path_through_symlinked_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, "data")
+            os.mkdir(real)
+            os.symlink(real, os.path.join(d, "alias"))
+            self.assertTrue(vi._same_path(os.path.join(real, "out"), os.path.join(d, "alias", "out")))
 
     def test_diff_missing_file_is_first_run(self) -> None:
         with tempfile.TemporaryDirectory() as d:
