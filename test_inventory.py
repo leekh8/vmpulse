@@ -79,6 +79,48 @@ class TestWriteCsv(unittest.TestCase):
             self.assertFalse(os.path.exists(path))
 
 
+class TestTerminalOutputSanitized(unittest.TestCase):
+    """서버가 정한 값(VM 이름, 상태 줄 등)의 제어문자가 터미널에 그대로 나가지 않는다."""
+
+    def test_table_replaces_escape_sequences(self) -> None:
+        recs = [{"vm_id": "vm-1", "name": "evil\x1b]0;pwn\x07\x1b[2J", "power_state": "POWERED_ON",
+                 "health": "running", "ip_address": "192.0.2.5\n", "tools_health": ""}]
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            vi.print_table(recs)
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertNotIn("\x07", out.getvalue())
+        self.assertIn("evil?]0;pwn??[2J", out.getvalue())
+
+    def test_table_sorts_null_names(self) -> None:
+        recs = [{"vm_id": "vm-1", "name": None, "power_state": "POWERED_ON", "health": "running"},
+                {"vm_id": "vm-2", "name": "b", "power_state": "POWERED_ON", "health": "running"}]
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            vi.print_table(recs)
+        self.assertNotIn("None", out.getvalue())
+        self.assertIn("총 2대", out.getvalue())
+
+    def test_http_reason_is_sanitized(self) -> None:
+        err = error.HTTPError("https://vcenter.example.com/api/session", 503,
+                              "Busy\x1b[31mRED", None, None)
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=err), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "p", False, None, args, api="rest")
+        self.assertNotIn("\x1b", str(cm.exception.code))
+        self.assertIn("Busy?[31mRED", str(cm.exception.code))
+
+    def test_transport_error_text_is_sanitized(self) -> None:
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=ValueError("bad\x1b[2Jbody")), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "p", False, None, args, api="rest")
+        self.assertNotIn("\x1b", str(cm.exception.code))
+
+
 class TestLoadEnv(unittest.TestCase):
     def test_parses_and_skips_comments_and_blanks(self) -> None:
         with tempfile.TemporaryDirectory() as d:

@@ -958,13 +958,21 @@ def print_table(records: list[dict], by_vcenter: bool = False) -> None:
     header = "  ".join(f"{t:<{w}}" for t, w in cols)
     print(header)
     print("-" * len(header))
-    for r in sorted(records, key=lambda x: (x.get("vcenter", ""), x["health"], x["name"])):
-        print("  ".join(f"{str(r.get(c, ''))[:w]:<{w}}" for c, w in cols))
+    # VM 이름, IP는 서버(와 게스트 OS)가 정한 값이다. ESC 같은 제어문자가 그대로 나가면 터미널
+    # 제어 시퀀스로 실행되므로 _printable을 거친다. 이름이 null이어도 정렬이 깨지지 않게 str로 비교한다.
+    for r in sorted(records, key=lambda x: (str(x.get("vcenter", "")), str(x.get("health", "")),
+                                            str(x.get("name", "")))):
+        print("  ".join(f"{_printable(_blank(r.get(c)), w):<{w}}" for c, w in cols))
     print(f"\n총 {len(records)}대  |  " + summarize(records))
     if by_vcenter:
         print("vCenter  |  " + summarize(records, "vcenter"))
     if with_tools:
         print("Tools  |  " + summarize(records, "tools_health"))
+
+
+def _blank(value: Any) -> Any:
+    """JSON null(None)을 빈 칸으로. 표와 CSV에 ``None``이 찍히지 않게 한다."""
+    return "" if value is None else value
 
 
 def csv_safe(value: Any) -> Any:
@@ -1222,15 +1230,16 @@ def _collect_one(host: str, user: str, password: str, insecure: bool, cafile: st
     except error.HTTPError as e:
         hint = ("인증 실패: 계정과 비밀번호 확인" if e.code == 401
                 else "URL/권한/스키마(/api vs /rest) 확인. 단독 ESXi면 VCENTER_API=soap")
-        sys.exit(f"API 오류 {e.code}: {e.reason} ({hint})")
+        # reason은 서버가 보낸 상태 줄이다. 제어문자를 지운 뒤 출력한다.
+        sys.exit(f"API 오류 {e.code}: {_printable(e.reason, 120)} ({hint})")
     except error.URLError as e:
-        sys.exit(f"접속 실패: {e.reason} (VCENTER_HOST/네트워크/인증서 확인)")
+        sys.exit(f"접속 실패: {_printable(e.reason)} (VCENTER_HOST/네트워크/인증서 확인)")
     except (OSError, http.client.HTTPException) as e:
         # 응답 읽기 중 타임아웃, 연결 끊김 등은 URLError로 감싸지지 않고 그대로 올라온다.
-        sys.exit(f"통신 오류: {type(e).__name__}: {e} (네트워크/타임아웃 확인)")
+        sys.exit(f"통신 오류: {type(e).__name__}: {_printable(e)} (네트워크/타임아웃 확인)")
     except ValueError as e:
         # JSONDecodeError, UnicodeDecodeError, XML 파싱 실패, 응답 형태 불일치 모두 ValueError 하위다.
-        sys.exit(f"응답을 해석하지 못했습니다: {e}. vCenter, ESXi가 아닌 "
+        sys.exit(f"응답을 해석하지 못했습니다: {_printable(e)}. vCenter, ESXi가 아닌 "
                  "프록시/로그인 페이지 응답일 수 있습니다 (VCENTER_HOST 확인).")
     return records
 

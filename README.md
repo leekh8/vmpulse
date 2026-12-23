@@ -181,7 +181,7 @@ particular environment is hard-coded; see `.env.example`.
 - TLS certificate and hostname verification are on by default. They are replaced only by an explicit `VCENTER_CERT_SHA256` pin (checked before any HTTP request byte is sent to the server; with an HTTPS proxy, the proxy `CONNECT` line goes out first) or turned off by an explicit `VCENTER_INSECURE=true`.
 - Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. The SOAP session cookie is kept in memory only and is never printed.
 - SOAP request XML escapes the user name, password and every server-provided value; characters XML 1.0 cannot carry are refused before sending. SOAP responses are parsed with DOCTYPE and entity declarations rejected, are capped at 16 MiB, and must carry the response element of the call that was made.
-- Server-provided text shown on the terminal (fault messages, certificate fields) has control characters replaced.
+- Server-provided text shown on the terminal (VM names, guest IPs, HTTP status reasons, fault and error messages, certificate fields) has control characters replaced with `?`, so a VM named with an escape sequence cannot drive the terminal.
 - Redirects are refused, because `urllib` would resend the `Authorization`, session and cookie headers to the new location.
 - Every request has a 30 second timeout. Once a session exists, the tool tries to delete it on exit, on success and on failure (SOAP: `DestroyView` for the container view, then `Logout`). These cleanup calls are best effort: a failure is ignored, and the server also expires idle sessions.
 - VM IDs from the server are percent-encoded as a single path segment; `.`, `..` and IDs that cannot be encoded are skipped for that VM only.
