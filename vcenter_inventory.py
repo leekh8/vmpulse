@@ -80,7 +80,24 @@ def read_env(path: str) -> dict[str, str]:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
             values[key] = value
+        if values.get("VCENTER_PASSWORD"):
+            _warn_if_shared(path, os.fstat(f.fileno()).st_mode)
     return values
+
+
+def _mode_is_shared(mode: int) -> bool:
+    """POSIX 권한에 그룹이나 다른 계정 비트가 하나라도 있으면 True (ssh 개인키 검사와 같은 기준)."""
+    return bool(mode & 0o077)
+
+
+def _warn_if_shared(path: str, mode: int) -> None:
+    """비밀번호가 든 설정 파일을 다른 계정이 읽을 수 있으면 경고만 한다(실행은 계속).
+
+    Windows의 권한 비트는 ACL을 반영하지 않으므로 POSIX에서만 본다.
+    """
+    if os.name == "posix" and _mode_is_shared(mode):
+        print(f"경고: {_printable(path)} 에 비밀번호가 있는데 다른 계정도 읽을 수 있습니다 "
+              f"(권한 {oct(mode & 0o777)}). chmod 600 을 권합니다.", file=sys.stderr)
 
 
 def load_env(path: str = ".env") -> None:

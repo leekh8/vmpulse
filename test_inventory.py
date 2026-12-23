@@ -203,6 +203,44 @@ class TestLoadEnv(unittest.TestCase):
                 os.environ.pop("VMPULSE_TEST_Q2", None)
 
 
+class TestEnvPermissionWarning(unittest.TestCase):
+    def test_mode_bits(self) -> None:
+        self.assertFalse(vi._mode_is_shared(0o100600))
+        self.assertFalse(vi._mode_is_shared(0o100400))
+        self.assertTrue(vi._mode_is_shared(0o100640))
+        self.assertTrue(vi._mode_is_shared(0o100604))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX 권한 비트")
+    def test_warns_only_for_shared_file_with_password(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.env")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("VCENTER_HOST=vc.example.test\nVCENTER_PASSWORD=x\n")
+            os.chmod(path, 0o644)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                vi.read_env(path)
+            self.assertIn("chmod 600", err.getvalue())
+            self.assertNotIn("=x", err.getvalue())
+            os.chmod(path, 0o600)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                vi.read_env(path)
+            self.assertEqual(err.getvalue(), "")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX 권한 비트")
+    def test_no_warning_without_password(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.env")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("VCENTER_HOST=vc.example.test\n")
+            os.chmod(path, 0o644)
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                vi.read_env(path)
+            self.assertEqual(err.getvalue(), "")
+
+
 class TestCsvInjection(unittest.TestCase):
     def test_formula_prefixes_are_escaped(self) -> None:
         for bad in ("=1+1", "+cmd", "-2+3", "@SUM(A1)", "\tx", "\rx", "  =HYPERLINK(1)"):

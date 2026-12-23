@@ -179,7 +179,7 @@ particular environment is hard-coded; see `.env.example`.
 ### Security behavior
 
 - TLS certificate and hostname verification are on by default. They are replaced only by an explicit `VCENTER_CERT_SHA256` pin (checked before any HTTP request byte is sent to the server; with an HTTPS proxy, the proxy `CONNECT` line goes out first) or turned off by an explicit `VCENTER_INSECURE=true`.
-- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. The SOAP session cookie is kept in memory only and is never printed.
+- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. On Linux and macOS a settings file that holds `VCENTER_PASSWORD` and is readable by group or others prints a `chmod 600` warning (the run continues). The SOAP session cookie is kept in memory only and is never printed.
 - SOAP request XML escapes the user name, password and every server-provided value; characters XML 1.0 cannot carry are refused before sending. SOAP responses are parsed with DOCTYPE and entity declarations rejected, are capped at 16 MiB, and must carry the response element of the call that was made.
 - Server-provided text shown on the terminal (VM names, guest IPs, HTTP status reasons, fault and error messages, certificate fields) has control characters replaced with `?`, so a VM named with an escape sequence cannot drive the terminal.
 - REST (JSON) responses are capped at 16 MiB as well; a larger body stops the run instead of filling memory.
