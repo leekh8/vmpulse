@@ -186,6 +186,7 @@ particular environment is hard-coded; see `.env.example`.
 - Redirects are refused, because `urllib` would resend the `Authorization`, session and cookie headers to the new location.
 - Every request has a 30 second timeout. Once a session exists, the tool tries to delete it on exit, on success and on failure (SOAP: `DestroyView` for the container view, then `Logout`). These cleanup calls are best effort: a failure is ignored, and the server also expires idle sessions.
 - VM IDs from the server are percent-encoded as a single path segment; `.`, `..` and IDs that cannot be encoded are skipped for that VM only.
+- CSV files are written to a temporary file in the same directory and then renamed into place, so a failed run never leaves a half-written file. On POSIX the file is created with mode `0600` (owner only), because the inventory lists internal IPs and hostnames.
 - CSV cells that start with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` so a VM name or guest hostname cannot run as a spreadsheet formula.
 
 ## Roadmap

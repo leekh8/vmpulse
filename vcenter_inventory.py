@@ -40,7 +40,8 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from typing import Any, NamedTuple
+from contextlib import contextmanager
+from typing import Any, Iterator, NamedTuple, TextIO
 from urllib import request, error
 from urllib.parse import quote
 from xml.parsers import expat
@@ -996,16 +997,43 @@ def csv_safe(value: Any) -> Any:
     return value
 
 
+@contextmanager
+def _atomic_text(path: str, encoding: str = "utf-8") -> Iterator[TextIO]:
+    """같은 디렉터리의 임시 파일에 쓰고 끝나면 ``path``로 바꿔 넣는다.
+
+    중간에 실패하면 임시 파일을 지우고 기존 파일은 그대로 둔다(cron이 읽는 CSV가 반쯤 쓰인
+    채로 남지 않는다). 임시 파일은 ``mkstemp``가 만들어 POSIX에서 권한이 0600이다.
+    인벤토리에는 내부 IP와 호스트명이 들어 있어 같은 서버의 다른 계정이 읽지 못하게 한다.
+    ``path``가 심볼릭 링크면 링크를 따라가 쓰지 않고 링크 자리를 새 파일로 바꾼다.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".vmpulse-", suffix=".tmp", dir=directory)
+    try:
+        # 짝 없는 서로게이트(JSON의 "\ud800" 등)는 UTF-8로 못 쓴다. 파일이 반쯤 쓰이다 멈추지 않게
+        # 역슬래시 표기 그대로 남긴다.
+        with os.fdopen(fd, "w", newline="", encoding=encoding, errors="backslashreplace") as f:
+            yield f
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_csv(records: list[dict], path: str) -> None:
-    """엑셀에서 한글이 안 깨지도록 utf-8-sig로 저장한다. 문자열 셀은 ``csv_safe``를 거친다."""
+    """엑셀에서 한글이 안 깨지도록 utf-8-sig로 저장한다. 문자열 셀은 ``csv_safe``를 거친다.
+
+    열은 모든 레코드의 키를 처음 나온 순서대로 합친 것이다(레코드마다 키가 달라도 실패하지 않는다).
+    """
     if not records:
         return
-    # 짝 없는 서로게이트(JSON의 "\ud800" 등)는 UTF-8로 못 쓴다. 파일이 반쯤 쓰이다 멈추지 않게
-    # 역슬래시 표기 그대로 남긴다.
-    with open(path, "w", newline="", encoding="utf-8-sig", errors="backslashreplace") as f:
-        writer = csv.DictWriter(f, fieldnames=list(records[0].keys()))
+    fields = list(dict.fromkeys(k for r in records for k in r))
+    with _atomic_text(path, "utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, restval="")
         writer.writeheader()
-        writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in records)
+        writer.writerows({k: csv_safe(_blank(v)) for k, v in r.items()} for r in records)
 
 
 class Config(NamedTuple):

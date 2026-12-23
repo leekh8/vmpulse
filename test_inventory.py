@@ -121,6 +121,46 @@ class TestTerminalOutputSanitized(unittest.TestCase):
         self.assertNotIn("\x1b", str(cm.exception.code))
 
 
+class TestAtomicCsv(unittest.TestCase):
+    def test_failure_keeps_previous_file_and_leaves_no_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv([{"vm_id": "vm-1", "name": "old"}], path)
+            with mock.patch.object(vi.csv.DictWriter, "writerows", side_effect=OSError("disk full")), \
+                 self.assertRaises(OSError):
+                write_csv([{"vm_id": "vm-2", "name": "new"}], path)
+            with open(path, encoding="utf-8-sig") as f:
+                self.assertIn("old", f.read())
+            self.assertEqual(os.listdir(d), ["out.csv"])
+
+    def test_overwrite_replaces_content(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv([{"vm_id": "vm-1", "name": "old"}], path)
+            write_csv([{"vm_id": "vm-2", "name": "new"}], path)
+            with open(path, encoding="utf-8-sig") as f:
+                text = f.read()
+        self.assertIn("new", text)
+        self.assertNotIn("old", text)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX 권한 비트")
+    def test_file_is_owner_only(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv([{"vm_id": "vm-1"}], path)
+            self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+
+    def test_columns_are_union_and_null_is_blank(self) -> None:
+        recs = [{"vm_id": "vm-1", "name": None}, {"vm_id": "vm-2", "name": "b", "extra": "x"}]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            write_csv(recs, path)
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0], {"vm_id": "vm-1", "name": "", "extra": ""})
+        self.assertEqual(rows[1]["extra"], "x")
+
+
 class TestLoadEnv(unittest.TestCase):
     def test_parses_and_skips_comments_and_blanks(self) -> None:
         with tempfile.TemporaryDirectory() as d:
