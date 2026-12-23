@@ -30,6 +30,7 @@ python vcenter_inventory.py --details   # also resolve guest IP/hostname (needs 
 python vcenter_inventory.py --tools     # also check VMware Tools on powered-on VMs
 python vcenter_inventory.py --csv out.csv
 python vcenter_inventory.py --json out.json                # or --json - for stdout instead of the table
+python vcenter_inventory.py --diff last.csv --csv last.csv # what changed since the last run, then update it
 python vcenter_inventory.py --env vc1.env --env esxi1.env   # several targets in one table
 python vcenter_inventory.py --show-cert                     # print the server certificate, no login
 ```
@@ -162,6 +163,30 @@ With more than one `--env`, each file is read on its own (shell environment
 variables are not mixed in), a `vcenter` column is added and a per-host count line
 is printed. A target that fails is reported and skipped; the others still run, and
 the exit code is 1.
+
+## What changed since the last run
+
+`--diff PREV.csv` compares this run with a CSV written earlier by `--csv` and prints the
+VMs that were added, removed or changed:
+
+```text
+지난 CSV 대비 (last.csv)  |  추가 1  삭제 1  변경 2
++ [192.0.2.10] vm-1201  build-runner-08
+- [192.0.2.10] vm-1190  build-runner-07
+~ [192.0.2.10] vm-1043  web-prod-02  power_state: POWERED_ON -> POWERED_OFF
+~ [192.0.2.10] vm-1042  db-prod-01  tools_health: OK -> TOOLS_OUTDATED
+```
+
+- VMs are matched on `(vcenter, vm_id)`, so the same `vm-1042` on two vCenters stays two
+  VMs. A CSV from an older version without the `vcenter` column is matched on `vm_id` alone.
+- Compared columns: `name`, `power_state`, `health`, `cpu`, `memory_mib`, and `tools_health`
+  when both runs have it (a run without `--tools` leaves it empty and is not reported as a change).
+  Guest IP and hostname are not compared.
+- The previous file is read before connecting, so `--diff last.csv --csv last.csv` compares
+  against the old content and then replaces it. A missing file is treated as the first run;
+  a file without a `vm_id` column stops the run before any login.
+- When some `--env` target fails, removals are not reported (its VMs would all look removed).
+- The diff is also included in `--json` output under `diff`. It does not change the exit code.
 
 ## JSON output
 

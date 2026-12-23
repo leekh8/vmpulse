@@ -161,6 +161,63 @@ class TestAtomicCsv(unittest.TestCase):
         self.assertEqual(rows[1]["extra"], "x")
 
 
+class TestDiffInventory(unittest.TestCase):
+    PREV = [
+        {"vcenter": "vc.example.test", "vm_id": "vm-1", "name": "'=x()", "power_state": "POWERED_ON",
+         "health": "running", "cpu": "2", "memory_mib": "1024", "tools_health": "OK"},
+        {"vcenter": "vc.example.test", "vm_id": "vm-2", "name": "b", "power_state": "POWERED_ON",
+         "health": "running", "cpu": "1", "memory_mib": "512", "tools_health": ""},
+    ]
+
+    def _cur(self, **over: Any) -> dict:
+        rec = {"vcenter": "vc.example.test", "vm_id": "vm-1", "name": "=x()",
+               "power_state": "POWERED_ON", "health": "running", "cpu": 2, "memory_mib": 1024,
+               "tools_health": "OK"}
+        rec.update(over)
+        return rec
+
+    def test_same_values_in_csv_form_are_not_changes(self) -> None:
+        # 수식 이스케이프된 이름, 문자열 "2" 와 정수 2 는 같은 값이다.
+        d = vi.diff_inventory(self.PREV[:1], True, [self._cur()])
+        self.assertEqual((d["added"], d["removed"], d["changed"]), ([], [], []))
+
+    def test_changes_added_removed(self) -> None:
+        d = vi.diff_inventory(self.PREV, True,
+                              [self._cur(cpu=4, tools_health="TOOLS_OUTDATED"),
+                               self._cur(vm_id="vm-3", name="c")])
+        self.assertEqual([(c["field"], c["before"], c["after"]) for c in d["changed"]],
+                         [("cpu", "2", "4"), ("tools_health", "OK", "TOOLS_OUTDATED")])
+        self.assertEqual([a["vm_id"] for a in d["added"]], ["vm-3"])
+        self.assertEqual([r["vm_id"] for r in d["removed"]], ["vm-2"])
+
+    def test_tools_health_ignored_when_one_side_ran_without_tools(self) -> None:
+        d = vi.diff_inventory(self.PREV[:1], True, [self._cur(tools_health="")])
+        self.assertEqual(d["changed"], [])
+
+    def test_same_vm_id_on_two_vcenters_is_two_vms(self) -> None:
+        d = vi.diff_inventory(self.PREV[:1], True, [self._cur(), self._cur(vcenter="vc2.example.test")])
+        self.assertEqual([(a["vcenter"], a["vm_id"]) for a in d["added"]],
+                         [("vc2.example.test", "vm-1")])
+
+    def test_old_csv_without_vcenter_matches_by_vm_id(self) -> None:
+        prev = [{k: v for k, v in self.PREV[0].items() if k != "vcenter"}]
+        d = vi.diff_inventory(prev, False, [self._cur()])
+        self.assertEqual((d["added"], d["removed"], d["changed"]), ([], [], []))
+
+    def test_removed_suppressed_after_partial_failure(self) -> None:
+        d = vi.diff_inventory(self.PREV, True, [self._cur()], report_removed=False)
+        self.assertEqual(d["removed"], [])
+        self.assertTrue(d["removed_skipped"])
+
+    def test_print_diff_sanitizes(self) -> None:
+        d = vi.diff_inventory([], True, [self._cur(vm_id="vm-9", name="a\x1b[2J")])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            vi.print_diff(d, "last.csv")
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("+ [vc.example.test] vm-9  a?[2J", out.getvalue())
+
+
 class TestLoadEnv(unittest.TestCase):
     def test_parses_and_skips_comments_and_blanks(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -1119,6 +1176,54 @@ class TestMainEsxi(_SoapCase):
         self.assertTrue(out.isascii())
         self.assertNotIn("\x9b", out)    # C1 CSI. XML 1.0이 실어 나를 수 있는 제어문자
         self.assertEqual(json.loads(out)["vms"][0]["name"], "\uac00\x9b2J")
+
+    def test_diff_against_previous_csv_then_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "last.csv")
+            _, _, _, code = self._main(_esxi_routes(), ["--tools", "--csv", path])
+            self.assertIsNone(code)
+            # 2번 VM이 사라지고, 3번이 켜지고, 4번이 새로 생겼다. =cmd() 이름은 그대로다.
+            routes = _esxi_routes(
+                RetrievePropertiesEx=_rp_body(
+                    _vm_obj("1", name="web", power="poweredOn", cpu="2", mem="4096",
+                            run="guestToolsRunning", ver="guestToolsCurrent")
+                    + _vm_obj("3", name="off", power="poweredOn", cpu="1", mem="1024",
+                              run="guestToolsRunning", ver="guestToolsCurrent")
+                    + _vm_obj("4", name="new", power="poweredOff", cpu="1", mem="512")))
+            jpath = os.path.join(d, "out.json")
+            _, out, _, code = self._main(
+                routes, ["--tools", "--diff", path, "--csv", path, "--json", jpath])
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                ids = [r["vm_id"] for r in csv.DictReader(f)]
+            with open(jpath, encoding="utf-8") as f:
+                doc = json.load(f)
+        self.assertIsNone(code)
+        self.assertIn("추가 1  삭제 1  변경 3", out)
+        self.assertIn("+ [esxi.example.test] 4  new", out)
+        self.assertIn("- [esxi.example.test] 2  '=cmd()", out)
+        self.assertIn("~ [esxi.example.test] 3  off  power_state: POWERED_OFF -> POWERED_ON", out)
+        self.assertIn("tools_health: N/A -> OK", out)
+        self.assertNotIn("  1  web", out)                # 바뀌지 않은 VM은 나오지 않는다
+        self.assertEqual(sorted(ids), ["1", "3", "4"])   # 비교 뒤에 새 결과로 덮어썼다
+        self.assertEqual([e["vm_id"] for e in doc["diff"]["added"]], ["4"])
+        self.assertFalse(doc["diff"]["removed_skipped"])
+
+    def test_diff_missing_file_is_first_run(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "none.csv")
+            _, out, err, code = self._main(_esxi_routes(), ["--diff", path])
+        self.assertIsNone(code)
+        self.assertIn("비교를 건너뜁니다", err)
+        self.assertNotIn("지난 CSV 대비", out)
+
+    def test_diff_bad_file_stops_before_connecting(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bad.csv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("a,b\n1,2\n")
+            fake, _, _, code = self._main(_esxi_routes(), ["--diff", path])
+        self.assertIn("vm_id", str(code))
+        self.assertEqual(fake.calls, [])
 
     def test_invalid_login_message_and_no_logout(self) -> None:
         routes = _esxi_routes(Login=("fault", _fault("InvalidLogin", "Cannot complete login.")))

@@ -20,6 +20,7 @@ Python 표준 라이브러리(urllib, xml)만 쓴다. pip install이 필요 없�
     python vcenter_inventory.py --tools          # 켜진 VM의 VMware Tools 상태와 판정
     python vcenter_inventory.py --csv out.csv
     python vcenter_inventory.py --json out.json  # '-' 면 표 대신 표준 출력
+    python vcenter_inventory.py --diff last.csv --csv last.csv   # 지난 결과와 비교 후 갱신
     python vcenter_inventory.py --env a.env --env b.env   # 여러 대
     python vcenter_inventory.py --show-cert      # 인증서 확인 후 종료(로그인 안 함)
 """
@@ -1061,10 +1062,89 @@ def write_csv(records: list[dict], path: str) -> None:
         writer.writerows({k: csv_safe(_blank(v)) for k, v in r.items()} for r in records)
 
 
+# 지난 CSV와 비교하는 칸. tools_health는 --tools 없이 돈 쪽이 빈칸이므로 양쪽 다 값이 있을 때만 본다.
+_DIFF_FIELDS = ("name", "power_state", "health", "cpu", "memory_mib", "tools_health")
+_DIFF_OPTIONAL = frozenset({"tools_health"})
+
+
+def _csv_cell(value: Any) -> str:
+    """``write_csv``가 이 값을 쓸 때의 문자열. 지난 CSV 값과 같은 표현으로 비교하려고 쓴다
+    (수식 이스케이프된 이름도 양쪽이 같은 모양이 된다)."""
+    v = csv_safe(_blank(value))
+    return v if isinstance(v, str) else str(v)
+
+
+def read_previous_csv(path: str) -> tuple[list[dict], bool]:
+    """이 도구가 쓴 CSV를 읽어 (행 목록, vcenter 열 유무)를 반환한다. vm_id 열이 없으면 ValueError."""
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        fields = reader.fieldnames or []
+        if "vm_id" not in fields:
+            raise ValueError("vm_id 열이 없습니다(이 도구가 쓴 CSV가 아닙니다)")
+        rows = list(reader)
+    return rows, "vcenter" in fields
+
+
+def diff_inventory(prev_rows: list[dict], prev_has_vcenter: bool, records: list[dict],
+                   report_removed: bool = True) -> dict:
+    """지난 CSV 행과 이번 레코드를 (vcenter, vm_id)로 맞춰 추가, 삭제, 변경을 낸다.
+
+    vcenter 열이 한쪽에만 있으면(예전 판의 CSV) vm_id만으로 맞춘다. vm_id가 빈 행은 맞출 키가
+    없어 비교하지 않는다. ``report_removed=False``면 삭제 판정을 생략한다. 일부 대상이 실패한
+    실행에서는 그 대상의 VM이 전부 "삭제"로 보이기 때문이다.
+    """
+    use_vc = prev_has_vcenter and all("vcenter" in r for r in records)
+
+    def key(vc: str, vm_id: str) -> tuple[str, str]:
+        return (vc if use_vc else "", vm_id)
+
+    prev = {key(r.get("vcenter") or "", r.get("vm_id") or ""): r
+            for r in prev_rows if r.get("vm_id")}
+    cur = {key(_csv_cell(r.get("vcenter")), _csv_cell(r.get("vm_id"))): r
+           for r in records if _csv_cell(r.get("vm_id"))}
+    added, removed, changed = [], [], []
+    for k in sorted(cur.keys() - prev.keys()):
+        added.append({"vcenter": k[0], "vm_id": k[1], "name": _csv_cell(cur[k].get("name"))})
+    if report_removed:
+        for k in sorted(prev.keys() - cur.keys()):
+            removed.append({"vcenter": k[0], "vm_id": k[1], "name": prev[k].get("name") or ""})
+    for k in sorted(cur.keys() & prev.keys()):
+        for field in _DIFF_FIELDS:
+            before = prev[k].get(field) or ""
+            after = _csv_cell(cur[k].get(field))
+            if field in _DIFF_OPTIONAL and not (before and after):
+                continue
+            if before != after:
+                changed.append({"vcenter": k[0], "vm_id": k[1],
+                                "name": _csv_cell(cur[k].get("name")),
+                                "field": field, "before": before, "after": after})
+    return {"added": added, "removed": removed, "changed": changed,
+            "removed_skipped": not report_removed}
+
+
+def print_diff(diff: dict, prev_path: str) -> None:
+    """``diff_inventory`` 결과를 한 줄씩 출력한다. 서버 값은 ``_printable``을 거친다."""
+    def label(e: dict) -> str:
+        vc = f"[{_printable(e['vcenter'], 60)}] " if e["vcenter"] else ""
+        return f"{vc}{_printable(e['vm_id'], 40)}  {_printable(e['name'], 60)}"
+
+    print(f"\n지난 CSV 대비 ({_printable(prev_path)})  |  추가 {len(diff['added'])}  "
+          f"삭제 {len(diff['removed'])}  변경 {len(diff['changed'])}")
+    for e in diff["added"]:
+        print(f"+ {label(e)}")
+    for e in diff["removed"]:
+        print(f"- {label(e)}")
+    for e in diff["changed"]:
+        print(f"~ {label(e)}  {e['field']}: {_printable(e['before'], 60)} -> "
+              f"{_printable(e['after'], 60)}")
+    if diff["removed_skipped"]:
+        print("(실패한 대상이 있어 삭제 판정은 생략했습니다)")
+
+
 JSON_SCHEMA_VERSION = 1
 
 
-def build_report(records: list[dict], targets: list[dict]) -> dict:
+def build_report(records: list[dict], targets: list[dict], diff: dict | None = None) -> dict:
     """``--json`` 출력 문서. 자격증명은 넣지 않는다(대상은 설정 파일 경로와 호스트만).
 
     targets: ``{"env", "host", "ok", "vms", "error"}`` 목록. 실패한 대상은 ``ok=false``와 오류 문구.
@@ -1080,6 +1160,7 @@ def build_report(records: list[dict], targets: list[dict]) -> dict:
             "tools_health": count_by(records, "tools_health"),
         },
         "vms": records,
+        **({"diff": diff} if diff is not None else {}),
     }
 
 
@@ -1191,6 +1272,9 @@ def main() -> None:
     parser.add_argument("--json", metavar="PATH",
                         help="결과를 JSON으로 저장(대상별 성공 여부, 요약, VM 목록). "
                              "'-' 면 표 대신 표준 출력으로 낸다")
+    parser.add_argument("--diff", metavar="PREV_CSV",
+                        help="지난번 --csv 결과와 비교해 추가, 삭제, 변경된 VM을 출력한다. "
+                             "파일이 없으면 비교만 건너뛴다(--csv 와 같은 경로를 줘도 된다)")
     parser.add_argument("--env", metavar="PATH", action="append",
                         help="접속 정보 파일. vCenter가 여러 대면 대마다 파일을 만들어 여러 번 준다 "
                              "(예: --env vc1.env --env vc2.env). 없으면 .env 하나")
@@ -1204,6 +1288,10 @@ def main() -> None:
     if args.show_cert is not None:
         _show_certs(args.show_cert, env_files, multi)
         return
+
+    # 지난 CSV는 접속 전에 읽는다. --csv 와 같은 경로여도 덮어쓰기 전 내용과 비교하고,
+    # 깨진 파일이면 vCenter에 붙기 전에 멈춘다.
+    previous = _load_previous(args.diff) if args.diff else None
 
     records: list[dict] = []
     failed: list[str] = []
@@ -1226,9 +1314,14 @@ def main() -> None:
         targets.append({"env": path, "host": cfg.host, "ok": True, "vms": len(got), "error": None})
         records += [{"vcenter": cfg.host, **r} for r in got]
 
+    diff = None
+    if previous is not None:
+        diff = diff_inventory(*previous, records, report_removed=not failed)
     json_stdout = args.json == "-"
     if not json_stdout:
         print_table(records, by_vcenter=multi)
+        if diff is not None:
+            print_diff(diff, args.diff)
     if args.csv:
         if records:
             write_csv(records, args.csv)
@@ -1236,7 +1329,7 @@ def main() -> None:
         else:
             print("\nCSV 미저장: 수집된 VM이 없습니다.", file=sys.stderr)
     if args.json:
-        report = build_report(records, targets)
+        report = build_report(records, targets, diff)
         if json_stdout:
             print(dump_json(report))
         else:
@@ -1244,6 +1337,17 @@ def main() -> None:
             print(f"JSON 저장: {args.json}", file=sys.stderr)
     if failed:
         sys.exit(f"vCenter {len(env_files)}대 중 {len(failed)}대 실패: " + " / ".join(failed))
+
+
+def _load_previous(path: str) -> tuple[list[dict], bool] | None:
+    """--diff 파일을 읽는다. 없으면 안내 후 None(첫 실행), 읽을 수 없으면 종료."""
+    if not os.path.exists(path):
+        print(f"--diff: {_printable(path)} 가 없어 비교를 건너뜁니다(첫 실행).", file=sys.stderr)
+        return None
+    try:
+        return read_previous_csv(path)
+    except (OSError, ValueError, csv.Error) as e:
+        sys.exit(f"--diff 파일을 읽지 못했습니다 ({_printable(path)}): {_printable(e)}")
 
 
 def _show_certs(host_arg: str, env_files: list[str], multi: bool) -> None:
