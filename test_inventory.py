@@ -112,6 +112,17 @@ class TestTerminalOutputSanitized(unittest.TestCase):
         self.assertNotIn("\x1b", str(cm.exception.code))
         self.assertIn("Busy?[31mRED", str(cm.exception.code))
 
+    def test_password_echoed_by_server_is_masked(self) -> None:
+        err = error.HTTPError("https://vcenter.example.com/api/session", 400,
+                              "bad user u pass S3cr3t!pw", None, None)
+        args = argparse.Namespace(details=False, tools=False)
+        with mock.patch.object(vi, "login", side_effect=err), \
+             mock.patch("sys.stderr", io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            vi._collect_one("vcenter.example.com", "u", "S3cr3t!pw", False, None, args, api="rest")
+        self.assertNotIn("S3cr3t!pw", str(cm.exception.code))
+        self.assertIn("pass ***", str(cm.exception.code))
+
     def test_transport_error_text_is_sanitized(self) -> None:
         args = argparse.Namespace(details=False, tools=False)
         with mock.patch.object(vi, "login", side_effect=ValueError("bad\x1b[2Jbody")), \
@@ -190,6 +201,21 @@ class TestDiffInventory(unittest.TestCase):
         self.assertEqual([a["vm_id"] for a in d["added"]], ["vm-3"])
         self.assertEqual([r["vm_id"] for r in d["removed"]], ["vm-2"])
 
+    def test_old_csv_with_several_vcenters_is_refused(self) -> None:
+        prev = [{k: v for k, v in self.PREV[0].items() if k != "vcenter"}]
+        with self.assertRaises(ValueError):
+            vi.diff_inventory(prev, False, [self._cur(), self._cur(vcenter="vc2.example.test")])
+
+    def test_reads_back_long_fields(self) -> None:
+        long_name = "n" * 200_000   # csv 모듈 기본 칸 한도(131072)보다 길다
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "last.csv")
+            write_csv([self._cur(name=long_name)], path)
+            rows, has_vc = vi.read_previous_csv(path)
+        self.assertEqual(rows[0]["name"], long_name)
+        self.assertTrue(has_vc)
+        self.assertEqual(csv.field_size_limit(), 131072)   # 전역 한도는 되돌린다
+
     def test_tools_health_ignored_when_one_side_ran_without_tools(self) -> None:
         d = vi.diff_inventory(self.PREV[:1], True, [self._cur(tools_health="")])
         self.assertEqual(d["changed"], [])
@@ -248,6 +274,34 @@ class TestFindIssues(unittest.TestCase):
                  self.assertRaises(SystemExit) as cm:
                 vi.main()
         self.assertIn("1대 실패", str(cm.exception.code))   # 문자열 = 종료 코드 1
+
+
+class TestDiffBaselineOnPartialFailure(unittest.TestCase):
+    def test_baseline_kept_when_a_target_fails(self) -> None:
+        def fake_collect(host, *a, **kw):
+            if host == "bad.example.test":
+                sys.exit("접속 실패")
+            return [{"vm_id": "vm-1", "name": "a", "power_state": "POWERED_ON", "health": "running"}]
+
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, "last.csv")
+            write_csv([{"vcenter": "bad.example.test", "vm_id": "vm-7", "name": "keep"}], base)
+            argv = []
+            for name, host in (("ok.env", "vc.example.test"), ("bad.env", "bad.example.test")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(f"VCENTER_HOST={host}\nVCENTER_USER=u\nVCENTER_PASSWORD=p\n")
+                argv += ["--env", os.path.join(d, name)]
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(vi, "_collect_one", side_effect=fake_collect), \
+                 mock.patch("sys.argv", ["vcenter_inventory.py", *argv, "--diff", base, "--csv", base]), \
+                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), \
+                 self.assertRaises(SystemExit):
+                vi.main()
+            with open(base, encoding="utf-8-sig") as f:
+                self.assertIn("keep", f.read())
+        self.assertIn("덮어쓰지 않습니다", err.getvalue())
+        self.assertIn("삭제 0대", out.getvalue())
+        self.assertIn("삭제 판정은 생략", out.getvalue())
 
 
 class TestLoadEnv(unittest.TestCase):
@@ -485,6 +539,19 @@ class TestRequests(_OpenerCase):
         self._patch({"/api/vcenter/vm": b"[" + b" " * 64 + b"]"})
         with mock.patch.object(vi, "MAX_JSON_RESPONSE", 32), self.assertRaises(ValueError):
             vi.collect_vms("vcenter.example.com", "tok", self.ctx, False)
+
+    def test_json_response_read_is_bounded(self) -> None:
+        sizes = []
+
+        class _Bounded(_Resp):
+            def read(self, n=-1):
+                sizes.append(n)
+                return super().read(n)
+
+        fake = self._patch({})
+        fake.open = lambda req, timeout=None: _Bounded(b"[]")
+        vi.collect_vms("vcenter.example.com", "tok", self.ctx, False)
+        self.assertEqual(sizes, [vi.MAX_JSON_RESPONSE + 1])   # 전체를 읽은 뒤 재지 않는다
 
     def test_json_response_at_cap_is_read(self) -> None:
         body = b"[]" + b" " * 30
@@ -1230,7 +1297,7 @@ class TestMainEsxi(_SoapCase):
             with open(jpath, encoding="utf-8") as f:
                 doc = json.load(f)
         self.assertIsNone(code)
-        self.assertIn("추가 1  삭제 1  변경 3", out)
+        self.assertIn("추가 1대  삭제 1대  변경 1대(3항목)", out)
         self.assertIn("+ [esxi.example.test] 4  new", out)
         self.assertIn("- [esxi.example.test] 2  '=cmd()", out)
         self.assertIn("~ [esxi.example.test] 3  off  power_state: POWERED_OFF -> POWERED_ON", out)
@@ -1239,6 +1306,13 @@ class TestMainEsxi(_SoapCase):
         self.assertEqual(sorted(ids), ["1", "3", "4"])   # 비교 뒤에 새 결과로 덮어썼다
         self.assertEqual([e["vm_id"] for e in doc["diff"]["added"]], ["4"])
         self.assertFalse(doc["diff"]["removed_skipped"])
+
+    def test_csv_and_json_same_path_is_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out")
+            fake, _, err, code = self._main(_esxi_routes(), ["--csv", path, "--json", path])
+        self.assertEqual(code, 2)
+        self.assertEqual(fake.calls, [])
 
     def test_diff_missing_file_is_first_run(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -1260,7 +1334,7 @@ class TestMainEsxi(_SoapCase):
     def test_fail_on_issues_exit_code(self) -> None:
         # 기본 경로에는 TOOLS_NOT_INSTALLED VM이 하나 있다.
         _, out, err, code = self._main(_esxi_routes(), ["--tools", "--fail-on-issues"])
-        self.assertEqual(code, vi.EXIT_ISSUES)
+        self.assertEqual(code, 3)   # 모니터링이 기대는 값. 상수가 바뀌면 깨져야 한다
         self.assertIn("문제 VM 1대", err)
         self.assertIn("총 3대", out)                       # 표는 먼저 다 나온다
         _, _, _, code = self._main(_esxi_routes(), ["--tools"])

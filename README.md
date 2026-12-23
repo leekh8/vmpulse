@@ -186,7 +186,7 @@ written before the exit code is set, and `--json` always carries `summary.issues
 VMs that were added, removed or changed:
 
 ```text
-지난 CSV 대비 (last.csv)  |  추가 1  삭제 1  변경 2
+지난 CSV 대비 (last.csv)  |  추가 1대  삭제 1대  변경 2대(2항목)
 + [192.0.2.10] vm-1201  build-runner-08
 - [192.0.2.10] vm-1190  build-runner-07
 ~ [192.0.2.10] vm-1043  web-prod-02  power_state: POWERED_ON -> POWERED_OFF
@@ -194,14 +194,20 @@ VMs that were added, removed or changed:
 ```
 
 - VMs are matched on `(vcenter, vm_id)`, so the same `vm-1042` on two vCenters stays two
-  VMs. A CSV from an older version without the `vcenter` column is matched on `vm_id` alone.
+  VMs. A CSV from an older version without the `vcenter` column is matched on `vm_id` alone;
+  that is refused (with a note, the run continues) when the current run covers several hosts.
+  Added and removed count VMs; changed counts VMs, with the number of changed columns in brackets.
 - Compared columns: `name`, `power_state`, `health`, `cpu`, `memory_mib`, and `tools_health`
   when both runs have it (a run without `--tools` leaves it empty and is not reported as a change).
   Guest IP and hostname are not compared.
 - The previous file is read before connecting, so `--diff last.csv --csv last.csv` compares
   against the old content and then replaces it. A missing file is treated as the first run;
   a file without a `vm_id` column stops the run before any login.
-- When some `--env` target fails, removals are not reported (its VMs would all look removed).
+- When some `--env` target fails, removals are not reported (its VMs would all look removed),
+  and if `--csv` points at the same file as `--diff` the baseline is kept instead of being
+  replaced by the partial result.
+- A run that collects zero VMs does not write a CSV (existing behavior), so the baseline is
+  not replaced in that case either.
 - The diff is also included in `--json` output under `diff`. It does not change the exit code.
 
 ## JSON output
@@ -230,6 +236,7 @@ into `jq` or a monitoring agent.
 - The output is ASCII only: non-ASCII and control characters are written as `\uXXXX`, so
   it is safe on any console code page and cannot carry terminal escape sequences.
 - No credentials are included; a target is identified by its settings file path and host.
+  `--csv` and `--json` must name different files.
 
 ## Configuration
 
@@ -248,7 +255,7 @@ particular environment is hard-coded; see `.env.example`.
 ### Security behavior
 
 - TLS certificate and hostname verification are on by default. They are replaced only by an explicit `VCENTER_CERT_SHA256` pin (checked before any HTTP request byte is sent to the server; with an HTTPS proxy, the proxy `CONNECT` line goes out first) or turned off by an explicit `VCENTER_INSECURE=true`.
-- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. On Linux and macOS a settings file that holds `VCENTER_PASSWORD` and is readable by group or others prints a `chmod 600` warning (the run continues). The SOAP session cookie is kept in memory only and is never printed.
+- Credentials come from `.env` or the environment only, never from command-line arguments, and are never printed. On Linux and macOS a settings file that holds `VCENTER_PASSWORD` and is grants any permission to group or others prints a `chmod 600` warning (the run continues). If a server echoes the password back in an error, it is replaced with `***` before the message is printed or stored in `--json`. The SOAP session cookie is kept in memory only and is never printed.
 - SOAP request XML escapes the user name, password and every server-provided value; characters XML 1.0 cannot carry are refused before sending. SOAP responses are parsed with DOCTYPE and entity declarations rejected, are capped at 16 MiB, and must carry the response element of the call that was made.
 - Server-provided text shown on the terminal (VM names, guest IPs, HTTP status reasons, fault and error messages, certificate fields) has control characters replaced with `?`, so a VM named with an escape sequence cannot drive the terminal.
 - REST (JSON) responses are capped at 16 MiB as well; a larger body stops the run instead of filling memory.
